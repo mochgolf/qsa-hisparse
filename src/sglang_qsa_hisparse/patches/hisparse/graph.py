@@ -67,9 +67,8 @@ _FULL_BACKEND = (
         "ForwardBatch.req_pool_indices_cpu (read by the runtime's begin_batch) and "
         "fills it in init_new for extend without speculative decoding; production "
         "also fills it, with the same expression, for decode when the "
-        "ScheduleBatch's hisparse_coordinator uses QSA leases. Decode is never "
-        "extend, so this after hook sets exactly that case and every other batch "
-        "keeps upstream's value, i.e. production's condition. Production's "
+        "ScheduleBatch's hisparse_coordinator uses QSA leases. The Qwen4 P2 "
+        "target verify graph also needs the CPU request IDs at replay. Production's "
         "kv_allocated_lens_cpu field (filled from req.kv when seq_lens_cpu is None) "
         "has no reader and would make two-batch overlap's filter_batch raise; it "
         "is dropped. The after hook covers every return of init_new, and nothing "
@@ -83,8 +82,13 @@ _FULL_BACKEND = (
     ),
 )
 def _carry_req_pool_indices_cpu(ret, cls, batch, model_runner, *args, **kwargs):
-    if batch.forward_mode.is_decode() and getattr(
-        getattr(batch, "hisparse_coordinator", None), "uses_qsa_hisparse_leases", False
+    coordinator = getattr(batch, "hisparse_coordinator", None)
+    if getattr(coordinator, "uses_qsa_hisparse_leases", False) and (
+        batch.forward_mode.is_decode()
+        or (
+            getattr(getattr(coordinator, "adapter", None), "verify_graph_enabled", False)
+            and batch.forward_mode.is_target_verify()
+        )
     ):
         ret.req_pool_indices_cpu = getattr(batch, "req_pool_indices_cpu", None)
 
@@ -148,6 +152,11 @@ def _reject_eager_qsa_graph_decode(self, forward_batch, *args, **kwargs):
     qsa = getattr(self.hisparse_coordinator, "adapter", None)
     if forward_batch.forward_mode.is_decode() and getattr(qsa, "graph_enabled", False):
         raise RuntimeError("QSA full graph decode cannot fall back to eager")
+    if (
+        getattr(qsa, "verify_graph_enabled", False)
+        and forward_batch.forward_mode.is_target_verify()
+    ):
+        raise RuntimeError("QSA full target verify graph cannot fall back to eager")
 
 
 # G01-G03 -----------------------------------------------------------------------
@@ -374,8 +383,10 @@ def capture_one_shape(
         "sglang.srt.model_executor.cuda_graph_buffer_registry.CudaGraphBufferRegistry.fill_from",
     ),
     reason=(
-        "Pinned definition with production's QSA changes: reject external "
-        "preplanning under the QSA graph, call qsa.prepare_graph_replay(batch, bs) "
+        "Pinned definition with production's QSA changes. Reject external "
+        "preplanning for plain QSA decode and prepare its QSA leases here. "
+        "EAGLE binds its verify leases in G03. Call "
+        "qsa.prepare_graph_replay(batch, bs) for plain decode "
         "after bs is computed and before buffer_registry.fill_from, and skip "
         "num_real_reqs.fill_ (three mid-function insertions; no runner seam lies "
         "between the bucket choice and fill_from). Keep main's direct ragged "
@@ -406,10 +417,10 @@ def load_batch(
     self.deepep_adapter.replay()
 
     qsa = getattr(self.model_runner.hisparse_coordinator, "adapter", None)
-    if (
-        getattr(qsa, "graph_enabled", False)
-        and not forward_batch.needs_forward_metadata_init()
-    ):
+    plain_qsa_graph = getattr(qsa, "graph_enabled", False) and not getattr(
+        qsa, "verify_graph_enabled", False
+    )
+    if plain_qsa_graph and not forward_batch.needs_forward_metadata_init():
         raise RuntimeError("QSA graph replay does not support external preplanning")
 
     if not forward_batch.needs_forward_metadata_init():
@@ -510,7 +521,7 @@ def load_batch(
     early_staged = self._take_early_verify_metadata(
         forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
     )
-    if getattr(qsa, "graph_enabled", False):
+    if plain_qsa_graph:
         qsa.prepare_graph_replay(forward_batch, bs)
 
     self.buffer_registry.fill_from(
@@ -609,17 +620,27 @@ def load_batch(
         "execute call. The scope only acts on an exception (fail_graph_replay, a "
         "no-op while no graph batch is prepared), the QSA graph requires "
         "FullCudaGraphBackend (G01), whose replay_session is a bare yield, so the "
-        "only change is that on an error the device timer exits before "
-        "fail_graph_replay drains the streams. hisparse: gated on "
+        "device timer exits before fail_graph_replay drains the streams. A QSA "
+        "target verify graph also binds its leases here, after native EAGLE "
+        "metadata preplanning. hisparse: gated on "
         "hisparse_coordinator.adapter."
     ),
 )
-def _qsa_graph_replay_scope(original, self, *args, **kwargs):
+def _qsa_graph_replay_scope(original, self, forward_batch, *args, **kwargs):
     qsa = getattr(self.model_runner.hisparse_coordinator, "adapter", None)
     if not getattr(qsa, "graph_enabled", False):
-        return original(self, *args, **kwargs)
+        return original(self, forward_batch, *args, **kwargs)
     with qsa.graph_replay_scope():
-        return original(self, *args, **kwargs)
+        if getattr(qsa, "verify_graph_enabled", False):
+            # EAGLE plans native attention metadata before execute. Bind the
+            # P2 lease only at replay, on the real forward producer stream.
+            count = (
+                forward_batch.batch_size
+                if forward_batch.needs_forward_metadata_init()
+                else self.bs
+            )
+            qsa.prepare_graph_replay(forward_batch, count)
+        return original(self, forward_batch, *args, **kwargs)
 
 
 @patch(

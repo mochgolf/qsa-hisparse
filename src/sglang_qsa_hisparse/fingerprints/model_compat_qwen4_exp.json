@@ -1,4 +1,22 @@
 {
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._patch_reasoning_skip_special_tokens": {
+    "def_line": 3382,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 3382,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._patch_reasoning_skip_special_tokens",
+    "sha256": "0f397c1e56bb238b4d8ad0348921a8c32dc8befea45a115270879e2285c752ac"
+  },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._process_messages": {
+    "def_line": 1815,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 1815,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._process_messages",
+    "sha256": "480f4974da5f7ce679578a2922452adc92304244690409459fd676a3d7b74e61"
+  },
   "sglang.srt.layers.dp_attention.is_dp_attention_enabled": {
     "def_line": 498,
     "file": "sglang/srt/layers/dp_attention.py",

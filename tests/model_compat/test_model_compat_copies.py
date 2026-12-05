@@ -79,7 +79,20 @@ COPIES = [
         "sglang/srt/layers/quantization/auto_round.py",
         "AutoRoundConfig.apply_gptq_quant_layer",
         "292216b3bc7d69c628e2778d1a595037f8b3fe982ace5beaee64ce2d99e92181",
-        [],
+        [
+            (
+                "",
+                "                if _use_ada_packed_linear(layer, ParallelLMHead):\n"
+                "                    return Qwen4AdaPackedLinearMethod(\n"
+                "                        is_head=isinstance(layer, ParallelLMHead)\n"
+                "                    )\n",
+            ),
+            (
+                "",
+                '                if os.environ.get("SGLANG_QSA_SM89_B1_W4_MOE") == "1":\n'
+                "                    return Qwen4AdaW4MoEMethod(quant_args_marlin)\n",
+            ),
+        ],
     ),
     (
         hc_mix,

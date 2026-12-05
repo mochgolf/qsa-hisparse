@@ -24,6 +24,18 @@ HOOK_TYPES = ("before", "after", "around", "replace")
 BACKEND = "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend"
 
 OVERRIDES = {
+    "E08": {
+        "patches": [
+            {"target": "sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.load_weights", "hook_type": "replace"},
+            {"target": "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj", "hook_type": "after"},
+        ]
+    },
+    "H08": {
+        "patches": [
+            {"target": "sglang.srt.layers.hyperconnection.GatedResidual.mix", "hook_type": "around"},
+            {"target": "sglang.srt.layers.hyperconnection.GatedResidual.combine_and_normalize", "hook_type": "around"},
+        ]
+    },
     "K03": {
         "patches": [
             {"target": "sglang.srt.mem_cache.qsa_kv_pool.QSATokenToKVPool.__init__", "hook_type": "around"},

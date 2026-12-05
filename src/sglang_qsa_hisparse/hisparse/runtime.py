@@ -16,9 +16,11 @@ import torch
 from sglang_qsa_hisparse.hisparse.config import (
     parallel_tp_rank,
     prefix_cache_options,
+    speculative_width,
     validate_configuration,
 )
 from sglang_qsa_hisparse.hisparse.layout import (
+    geometry_from_full_pool,
     pack_c4,
     stage_short_prefix,
     unpack_index,
@@ -42,6 +44,10 @@ class _RequestCache(QSAHiSparseSingleRequest):
     def __init__(self, adapter, lease):
         self.adapter, self.lease = adapter, lease
         self.pool, self.device = adapter.pool, adapter.device
+        self.geometry = getattr(adapter, "geometry", None) or geometry_from_full_pool(
+            adapter.full, len(adapter.layer_ids)
+        )
+        self.ITEM = self.geometry.item_bytes
         self.strict, self.capacity = adapter.strict, adapter.capacity
         self.generation = lease.generation
         self.copy_stream = adapter.copy_stream
@@ -69,6 +75,7 @@ class _RequestCache(QSAHiSparseSingleRequest):
                 ring_k.zero_()
                 ring_v.zero_()
         self.handoff_event = None
+        self.verify_done = None
 
     def make_state(self):
         self.adapter.slots.require(self.lease, "copying")
@@ -76,7 +83,9 @@ class _RequestCache(QSAHiSparseSingleRequest):
         shared = self.adapter.layer_states[len(self.states)]
         slot = self.lease.slot
         state = {name: shared[name][slot : slot + 1] for name in ("tokens", "lru")}
-        state["hot"] = shared["hot"].view(self.adapter.max_requests, 2112, 2048)[slot]
+        state["hot"] = shared["hot"].view(
+            self.adapter.max_requests, 2112, self.ITEM
+        )[slot]
         state["hot"].zero_()
         state["tokens"].fill_(-1)
         state["lru"].copy_(self.adapter.initial_lru)
@@ -98,6 +107,12 @@ class QSAHiSparseRuntime:
 
     uses_qsa_hisparse_leases = True
 
+    def _geometry(self):
+        geometry = getattr(self, "geometry", None)
+        if geometry is not None:
+            return geometry
+        return geometry_from_full_pool(self.full, len(self.layer_ids))
+
     def __init__(self, runner, mode):
         if mode not in ("p2-offload", "p2-resident"):
             raise ValueError("QSA P2 requires an explicit resident/offload arm")
@@ -114,13 +129,21 @@ class QSAHiSparseRuntime:
         if self.observe not in ("strict", "light"):
             raise ValueError("QSA P2 requires strict/light observation")
         self.strict = self.observe == "strict"
-        validate_configuration(
+        self.geometry = validate_configuration(
             runner.server_args,
             self.pool,
             p2=True,
             graph=self.graph_enabled,
             strict=self.strict,
+            model_config=getattr(runner, "model_config", None),
         )
+        self.verify_width = speculative_width(runner.server_args)
+        if self.verify_width and mode != "p2-offload":
+            raise ValueError("QSA P2 speculative verification uses offloaded KV backing")
+        self.verify_active = False
+        self.verify_graph_enabled = self.graph_enabled and self.verify_width > 0
+        self.verify_graph_replayed = False
+        self.ITEM = self.geometry.item_bytes
         self.max_requests = int(runner.server_args.max_running_requests)
         self.graph_batch_sizes = tuple(range(1, self.max_requests + 1))
         from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
@@ -195,7 +218,9 @@ class QSAHiSparseRuntime:
                 if hasattr(getattr(runner.model_config, "hf_config", None), "to_dict")
                 else repr(getattr(runner.model_config, "hf_config", None)),
             )
-        self.slots = QSAHiSparseSlots(self.capacity, 64, self.max_requests)
+        self.slots = QSAHiSparseSlots(
+            self.capacity, 64, self.max_requests, verify_width=self.verify_width
+        )
         self.req_pool = runner.req_to_token_pool
         if (
             self.prefix_cache is not None
@@ -213,17 +238,24 @@ class QSAHiSparseRuntime:
         expected_raw = (
             self.slots.raw_pool_size if mode == "p2-offload" else self.pool.size
         )
+        self.layer_ids = list(self.pool.full_attention_layer_id_mapping)
         if (
             self.full.size != expected_raw
             or self.full.page_size != 64
             or self.full.dtype != self.pool.dtype
             or self.full.device != self.pool.device
-            or self.full.head_num != 1
-            or self.full.head_dim != 256
-            or self.full.layer_num != 12
+            or self.full.head_num != self.geometry.head_num
+            or self.full.head_dim != self.geometry.head_dim
+            or self.full.layer_num != self.geometry.layer_count
+            or len(self.layer_ids) != self.geometry.layer_count
             or self.full.kv_cache_layout.lower() != "nhd"
             or any(
-                tuple(t.shape) != (expected_raw + 64, 1, 256)
+                tuple(t.shape)
+                != (
+                    expected_raw + 64,
+                    self.geometry.head_num,
+                    self.geometry.head_dim,
+                )
                 for t in self.full.k_buffer + self.full.v_buffer
             )
         ):
@@ -231,7 +263,6 @@ class QSAHiSparseRuntime:
                 "QSA P2 raw backing geometry/capacity does not match the lease layout"
             )
         self.device, self.rank = self.pool.device, parallel_tp_rank()
-        self.layer_ids = list(self.pool.full_attention_layer_id_mapping)
         self.raw_ptrs = [t.data_ptr() for t in self.full.k_buffer + self.full.v_buffer]
         self.index_ptr = self.pool.qsa_compressed_flat.data_ptr()
         self.copy_stream = torch.cuda.Stream(device=self.device)
@@ -252,13 +283,22 @@ class QSAHiSparseRuntime:
         if directory:
             Path(directory).mkdir(parents=True, exist_ok=True)
             self.path = Path(directory) / f"rank-{self.rank}.jsonl"
+        self.refetch_stats = (
+            self.path is not None
+            and os.environ.get("SGLANG_QSA_HISPARSE_V3_REFETCH_STATS") == "1"
+        )
         start = time.monotonic()
         self.host_slabs = None
         host_alloc_wall_ms = 0.0
         self.workspace = []
         if mode == "p2-offload":
             self.host_slabs = torch.empty(
-                (self.max_requests, 12, self.capacity // 4, 2048),
+                (
+                    self.max_requests,
+                    self.geometry.layer_count,
+                    self.capacity // 4,
+                    self.ITEM,
+                ),
                 dtype=torch.uint8,
                 pin_memory=True,
             )
@@ -266,6 +306,12 @@ class QSAHiSparseRuntime:
             self._allocate_decode_workspace()
             if self.graph_enabled:
                 self._allocate_graph_workspace()
+        if self.verify_width:
+            # SGLang reserves logical pages through this method when a HiSparse
+            # coordinator is present. QSA's ordinary allocator already manages
+            # only logical IDs; the runtime maps raw K/V separately.
+            allocator = runner.token_to_kv_pool_allocator
+            allocator.alloc_logical_only = allocator.alloc_extend
         self.record(
             "init", allocation_phase="startup", host_alloc_wall_ms=host_alloc_wall_ms
         )
@@ -273,18 +319,43 @@ class QSAHiSparseRuntime:
     def _allocate_decode_workspace(self):
         """Fixed backing; persistent rows are lease slots, scratch rows are batch order."""
         device, layers, blocks = self.device, len(self.layer_ids), self.capacity // 4
+        geometry = self._geometry()
+        self.geometry = geometry
+        self.ITEM = geometry.item_bytes
         self.indices = (
-            unpack_index(device)[None]
-            + torch.arange(self.max_requests, device=device)[:, None] * 4096
+            unpack_index(
+                device,
+                head_num=geometry.head_num,
+                head_dim=geometry.head_dim,
+            )[None]
+            + torch.arange(self.max_requests, device=device)[:, None]
+            * geometry.index_stride
         ).flatten()
         self.gathered = torch.empty(
-            (self.max_requests * 512, 2048), dtype=torch.uint8, device=device
+            (self.max_requests * geometry.blocks_per_selection, self.ITEM),
+            dtype=torch.uint8,
+            device=device,
         )
         self.unpacked = torch.empty(
-            (self.max_requests, 2, 2048, 1, 256), dtype=torch.uint8, device=device
+            (
+                self.max_requests,
+                2,
+                geometry.TOKEN_TOPK,
+                geometry.head_num,
+                geometry.head_dim,
+            ),
+            dtype=torch.uint8,
+            device=device,
         )
         self.compact = torch.zeros(
-            (2, self.max_requests * 2052, 1, 256), dtype=torch.uint8, device=device
+            (
+                2,
+                self.max_requests * 2052,
+                geometry.head_num,
+                geometry.head_dim,
+            ),
+            dtype=torch.uint8,
+            device=device,
         )
         self.compact_table = torch.zeros(
             (self.max_requests, self.capacity), dtype=torch.int32, device=device
@@ -340,11 +411,25 @@ class QSAHiSparseRuntime:
             self.miss_count,
             self.initial_lru,
         ]
+        if getattr(self, "verify_width", 0):
+            rows = self.max_requests * self.verify_width
+            self.verify_compact = torch.empty(
+                (2, rows * 2052, geometry.head_num, geometry.head_dim),
+                dtype=torch.uint8,
+                device=device,
+            )
+            self.verify_table = torch.zeros(
+                (rows, self.capacity), dtype=torch.int32, device=device
+            )
+            self.verify_rows = torch.arange(rows, dtype=torch.int32, device=device)
+            self.workspace.extend((self.verify_compact, self.verify_table, self.verify_rows))
         self.layer_states = []
         for li in range(layers):
             shared = {
                 "hot": torch.zeros(
-                    (self.max_requests * 2112, 2048), dtype=torch.uint8, device=device
+                    (self.max_requests * 2112, self.ITEM),
+                    dtype=torch.uint8,
+                    device=device,
                 ),
                 "tokens": torch.full(
                     (self.max_requests, 2112), -1, dtype=torch.int32, device=device
@@ -376,6 +461,33 @@ class QSAHiSparseRuntime:
         self.graph_producer = torch.cuda.Event()
         self.graph_copy_done = torch.cuda.Event()
         self.graph_audit = None
+        if getattr(self, "verify_graph_enabled", False):
+            from sglang_qsa_hisparse.hisparse.speculative_graph import PackedVerifyCache
+            from sglang_qsa_hisparse.hisparse.verify_graph_commit import PackedVerifyCommit
+
+            self.graph_verify_locs = torch.arange(
+                self.max_requests * self.verify_width,
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.verify_ring_start = self.slots.page_size + self.slots.staging_tokens
+            self.verify_proposal_start = self.verify_ring_start + 5 * self.max_requests
+            self.verify_cache = PackedVerifyCache(
+                self.host_slabs,
+                self.device,
+                heads=self.geometry.head_num,
+                head_dim=self.geometry.head_dim,
+                refetch_stats=self.refetch_stats,
+            )
+            self.verify_commit = PackedVerifyCommit(
+                self.full,
+                self.host_slabs,
+                self.verify_ring_start,
+                self.verify_proposal_start,
+                self.device,
+            )
+            self.workspace.append(self.graph_verify_locs)
+            return
         if self.strict:
             layers = len(self.layer_ids)
             self.graph_audit = {
@@ -448,7 +560,12 @@ class QSAHiSparseRuntime:
         try:
             self.graph_capture_size = count
             self.offloaded = True
-            self.raw_write_locs = self.batch_write_locs[:count]
+            if getattr(self, "verify_graph_enabled", False):
+                self.verify_active = True
+                # The pool reserves the initial page for capture's dummy rows.
+                self.raw_write_locs = self.graph_verify_locs[: count * self.verify_width]
+            else:
+                self.raw_write_locs = self.batch_write_locs[:count]
             self.row_slots = self.batch_slots[:count]
             self.real.zero_()
             self.batch_write_locs.zero_()  # Reserved raw row zero, never a lease ring.
@@ -485,6 +602,7 @@ class QSAHiSparseRuntime:
         finally:
             self.graph_capture_size = None
             self.offloaded = False
+            self.verify_active = False
             self.raw_write_locs = None
             try:
                 self.real.zero_()
@@ -552,6 +670,10 @@ class QSAHiSparseRuntime:
         tensors.update(
             {f"audit.{name}": value for name, value in (self.graph_audit or {}).items()}
         )
+        if getattr(self, "verify_graph_enabled", False):
+            tensors["verify_raw_write_locs"] = self.graph_verify_locs
+            tensors["verify_compact"] = self.verify_compact
+            tensors["verify_table"] = self.verify_table
         return {
             name: {
                 "ptr": value.data_ptr(),
@@ -563,16 +685,23 @@ class QSAHiSparseRuntime:
         }
 
     def prepare_graph_replay(self, batch, count):
+        verify_graph = getattr(self, "verify_graph_enabled", False)
+        valid_mode = (
+            batch.forward_mode.is_target_verify()
+            if verify_graph else batch.forward_mode.is_decode()
+        )
         if (
             not self.graph_enabled
             or count != batch.batch_size
             or count not in self.graph_batch_sizes
-            or not batch.forward_mode.is_decode()
+            or not valid_mode
             or self.graph_batch is not None
             or self.graph_capture_size is not None
         ):
-            raise RuntimeError("QSA graph replay requires exact unpadded decode rows")
+            raise RuntimeError("QSA graph replay requires exact unpadded rows")
         self.begin_batch(batch, graph=True)
+        if verify_graph:
+            return
         # One stream wait protects every newest row before a new replay can write.
         if self.graph_copy_pending:
             torch.cuda.current_stream(self.device).wait_event(self.graph_copy_done)
@@ -598,7 +727,12 @@ class QSAHiSparseRuntime:
             if self.producer_stream is not None
             else torch.cuda.current_stream(self.device)
         )
-        for stream in (producer, self.copy_stream):
+        streams = [producer, self.copy_stream]
+        if getattr(self, "verify_graph_enabled", False):
+            replay_stream = torch.cuda.current_stream(self.device)
+            if replay_stream not in streams:
+                streams.append(replay_stream)
+        for stream in streams:
             try:
                 stream.synchronize()
             except BaseException as error:
@@ -632,11 +766,15 @@ class QSAHiSparseRuntime:
             self.graph_failed_leases.difference_update(leases)
         finally:
             self.graph_batch = None
+            if getattr(self, "verify_graph_enabled", False):
+                self.verify_active = self.verify_graph_replayed = False
+                self.raw_write_locs = None
 
     def finish_graph_replay(self, count, *, native_key=None, native_backend=None):
         saved = self.graph_batch
         if saved is None or len(saved) != count:
             raise RuntimeError("QSA graph replay has no matching prepared batch")
+        verify_graph = getattr(self, "verify_graph_enabled", False)
         try:
             if native_backend is not None and (
                 native_key not in native_backend._graphs or native_key.size != count
@@ -651,6 +789,21 @@ class QSAHiSparseRuntime:
                     raise RuntimeError(
                         "QSA graph writeback generation/sequence changed"
                     )
+            if verify_graph:
+                self.verify_graph_replayed = True
+                self.record(
+                    "verify_graph_replay",
+                    batch_size=count,
+                    graph_key=vars(native_key) if native_key is not None else None,
+                    graph_backend=type(native_backend).__name__,
+                    native_key_present=native_key in getattr(native_backend, "_graphs", {}),
+                    ordered_leases=[
+                        [lease.req_pool_idx, lease.generation, lease.rid, lease.slot]
+                        for lease, _ in saved
+                    ],
+                    rows=[{"rid": lease.rid} for lease, _ in saved],
+                )
+                return
             producer = torch.cuda.current_stream(self.device)
             self.graph_producer.record(producer)
             closing = [
@@ -676,7 +829,7 @@ class QSAHiSparseRuntime:
                     for layer_state in state.states:
                         layer_state.update(done=self.graph_copy_done, copy_begin=None)
                         layer_state["copy_epoch"] = self.graph_copy_epoch
-                        layer_state["writeback_bytes"] += 2048
+                        layer_state["writeback_bytes"] += self.ITEM
                 self.record(
                     "graph_copy_submit",
                     copy_epoch=self.graph_copy_epoch,
@@ -689,7 +842,7 @@ class QSAHiSparseRuntime:
                             "seq_len": s.seq_len,
                             "block": block,
                             "layer_id": self.layer_ids[li],
-                            "bytes": 2048,
+                            "bytes": self.ITEM,
                             "host_dst_ptr": s.host[li, block].data_ptr(),
                         }
                         for s, block in closing
@@ -712,7 +865,7 @@ class QSAHiSparseRuntime:
                     [x.req_pool_idx, x.generation, x.rid, x.slot] for x, _ in saved
                 ],
                 close_rows=len(closing),
-                writeback_bytes=len(closing) * len(self.layer_ids) * 2048,
+                writeback_bytes=len(closing) * len(self.layer_ids) * self.ITEM,
             )
         except BaseException as error:
             # A failed copy/event submission may have no completion event to drain.
@@ -720,7 +873,8 @@ class QSAHiSparseRuntime:
             self.fail_graph_replay(error)
             raise
         finally:
-            self.graph_batch = None
+            if not verify_graph:
+                self.graph_batch = None
 
     def _check_graph_close(self, closing, *, host):
         for state, block in closing:
@@ -819,12 +973,10 @@ class QSAHiSparseRuntime:
     def record(self, event, lease=None, **extra):
         if self.path is None:
             return
-        if self.observe == "light" and event in (
-            "prefill_chunk",
-            "decode_batch",
-            "graph_replay",
-            "graph_copy_wait",
-            "graph_copy_submit",
+        if self.observe == "light" and (
+            event in (
+                "prefill_chunk", "decode_batch", "graph_replay", "graph_copy_wait", "graph_copy_submit"
+            ) or (getattr(self, "verify_graph_enabled", False) and event.startswith("verify_"))
         ):
             # Keep the ordered schedule without synchronizing GPU page inventories.
             row = {
@@ -836,6 +988,13 @@ class QSAHiSparseRuntime:
                 "forward_id": self.forward_id,
                 **extra,
             }
+            if lease is not None:
+                row.update(
+                    req_pool_idx=lease.req_pool_idx,
+                    generation=lease.generation,
+                    rid=lease.rid,
+                    lease_slot=lease.slot,
+                )
             with self.path.open("a") as stream:
                 stream.write(json.dumps(row) + "\n")
             return
@@ -927,6 +1086,8 @@ class QSAHiSparseRuntime:
             req_idx, int(self.req_pool.req_generation[req_idx]), rid
         )
         state = _RequestCache(self, lease)
+        if getattr(self, "verify_graph_enabled", False):
+            self.verify_cache.reset(lease.slot)
         state.prefix_epoch = getattr(getattr(self, "prefix_cache", None), "epoch", None)
         state.prefix_basis_entry_id = None
         state.prefix_basis_length = 0
@@ -951,7 +1112,8 @@ class QSAHiSparseRuntime:
                 size += tensor[:1].nbytes
         size += sum(t[:4].nbytes for t in self.pool.qsa_key_state_buffer_pool)
         size += self.pool.qsa_rope_position_buffer[:4].nbytes
-        size += delta * len(self.layer_ids) * 2 * 256
+        geometry = self._geometry()
+        size += delta * len(self.layer_ids) * geometry.token_bytes
         size += sum(
             t[: delta // 4].nbytes for t in self.pool.qsa_compressed_k_buffer_pool
         )
@@ -1115,7 +1277,14 @@ class QSAHiSparseRuntime:
             for offset in range(start, length, 4096):
                 stop = min(offset + 4096, length)
                 raw = torch.empty(
-                    (len(self.layer_ids), 2, stop - offset, 1, 256), dtype=torch.uint8
+                    (
+                        len(self.layer_ids),
+                        2,
+                        stop - offset,
+                        self.geometry.head_num,
+                        self.geometry.head_dim,
+                    ),
+                    dtype=torch.uint8,
                 )
                 shape = self.pool.qsa_compressed_k_buffer_pool[0].shape[1:]
                 index = torch.empty(
@@ -1234,7 +1403,13 @@ class QSAHiSparseRuntime:
         for segment in snapshot.segments:
             if (
                 segment.raw.shape
-                != (len(self.layer_ids), 2, segment.stop - segment.start, 1, 256)
+                != (
+                    len(self.layer_ids),
+                    2,
+                    segment.stop - segment.start,
+                    self.geometry.head_num,
+                    self.geometry.head_dim,
+                )
                 or segment.raw.dtype != torch.uint8
             ):
                 raise ValueError("QSA prefix raw geometry differs")
@@ -1287,23 +1462,37 @@ class QSAHiSparseRuntime:
                     raise ValueError("QSA prefix PLE geometry differs")
 
     def begin_batch(self, batch, *, graph=False):
+        if getattr(self, "verify_active", False):
+            raise RuntimeError("QSA P2 target verification is still awaiting acceptance")
         if batch.forward_mode.is_idle():
             self.batch_requests = []
             return
         decode = batch.forward_mode.is_decode()
-        if not decode and not batch.forward_mode.is_extend():
-            raise RuntimeError("QSA P2 supports plain extend/decode only")
+        verify = getattr(self, "verify_width", 0) and batch.forward_mode.is_target_verify()
+        if verify and graph and not getattr(self, "verify_graph_enabled", False):
+            raise RuntimeError("QSA P2 target verification uses eager execution")
+        staged = decode or verify
+        if not staged and not batch.forward_mode.is_extend():
+            raise RuntimeError("QSA P2 unsupported forward mode")
+        req_indices_cpu = batch.req_pool_indices_cpu
+        seq_lens_cpu = batch.seq_lens_cpu
+        if verify:
+            # Older eager callers may omit the CPU metadata.
+            if req_indices_cpu is None:
+                req_indices_cpu = batch.req_pool_indices.cpu()
+            if seq_lens_cpu is None:
+                seq_lens_cpu = batch.seq_lens.cpu()
         if (
             not 1 <= batch.batch_size <= self.max_requests
-            or (not decode and batch.batch_size != 1)
-            or batch.req_pool_indices_cpu is None
-            or batch.seq_lens_cpu is None
+            or (not staged and batch.batch_size != 1)
+            or req_indices_cpu is None
+            or seq_lens_cpu is None
             or not batch.rids
             or len(batch.rids) != batch.batch_size
         ):
             raise RuntimeError("QSA P2 requires real bounded rows and CPU metadata")
-        req_indices = batch.req_pool_indices_cpu.tolist()
-        seq_lens = batch.seq_lens_cpu.tolist()
+        req_indices = req_indices_cpu.tolist()
+        seq_lens = seq_lens_cpu.tolist()
         if (
             len(req_indices) != batch.batch_size
             or len(seq_lens) != batch.batch_size
@@ -1320,15 +1509,18 @@ class QSAHiSparseRuntime:
             if not 1 <= seq <= self.capacity:
                 raise ValueError("QSA P2 request exceeds context capacity")
             if req_idx not in self.requests:
-                if decode:
+                if staged:
                     raise RuntimeError("QSA P2 decode without an admitted lease")
                 self._acquire_request(req_idx, rid)
             state = self._request(req_idx, rid)
-            self.slots.require(state.lease, "decode" if decode else "prefill")
+            self.slots.require(state.lease, "decode" if staged else "prefill")
             if graph and (
                 len(state.states) != len(self.layer_ids)
                 or any(s["generation"] != state.generation for s in state.states)
-                or state.graph_identity != self.native_lease_snapshot(state)
+                or (
+                    (not verify or self.strict)
+                    and state.graph_identity != self.native_lease_snapshot(state)
+                )
             ):
                 raise RuntimeError("QSA graph native/layer ownership changed")
             states.append(state)
@@ -1347,6 +1539,9 @@ class QSAHiSparseRuntime:
             )
         self.forward_id += 1
         self.batch_requests = states
+        if verify:
+            self._begin_verify(batch, seq_lens, graph=graph)
+            return
         for state, seq in zip(states, seq_lens):
             state.seq_len = seq
             if decode:
@@ -1418,6 +1613,123 @@ class QSAHiSparseRuntime:
                 ],
             )
 
+    def _begin_verify(self, batch, seq_lens, *, graph=False):
+        width = self.verify_width
+        if batch.out_cache_loc.numel() != len(self.batch_requests) * width:
+            raise RuntimeError("QSA P2 verify locations do not match the draft width")
+        locations = []
+        for state, seq in zip(self.batch_requests, seq_lens):
+            if not state.offloaded or state.seq_len != seq or seq + width > self.capacity:
+                raise RuntimeError(
+                    f"QSA P2 invalid verify prefix for {state.lease.rid}: "
+                    f"scheduler={seq}, committed={state.seq_len}, width={width}"
+                )
+            scratch = self.slots.verify_slice(state.lease)
+            locations.extend(range(scratch.start, scratch.stop))
+        # QSA index-K still uses logical out_cache_loc. Only target K/V
+        # writes are redirected to the physical proposal rows.
+        if graph:
+            count = len(self.batch_requests)
+            self.raw_write_locs = self.graph_verify_locs[: count * width]
+            self.raw_write_locs.copy_(
+                torch.tensor(locations, dtype=torch.int64), non_blocking=True
+            )
+            self.batch_slots[:count].copy_(
+                torch.tensor([s.lease.slot for s in self.batch_requests], dtype=torch.int32),
+                non_blocking=True,
+            )
+            self.graph_seq_lens[:count].copy_(batch.seq_lens)
+            self.real.fill_(count)
+        else:
+            self.raw_write_locs = torch.tensor(locations, dtype=torch.int64, device=self.device)
+        self.offloaded = self.verify_active = True
+        self.record(
+            "verify_batch",
+            rows=[
+                {
+                    "rid": state.lease.rid,
+                    "committed_length": state.seq_len,
+                    "verify_tokens": width,
+                }
+                for state in self.batch_requests
+            ],
+        )
+
+    def commit_verify(self, batch, accept_indices):
+        if batch.forward_mode.is_idle():
+            return
+        if not self.verify_active or len(batch.reqs) != len(self.batch_requests):
+            raise RuntimeError("QSA P2 verify result has no matching target batch")
+        graph = getattr(self, "verify_graph_enabled", False)
+        if graph and not self.verify_graph_replayed:
+            raise RuntimeError("QSA P2 cannot commit before target graph replay")
+        width = self.verify_width
+        rows = accept_indices.tolist()
+        if len(rows) != len(self.batch_requests):
+            raise RuntimeError("QSA P2 verify result has a different row count")
+
+        keep = []
+        for i, (row, req, state) in enumerate(zip(rows, batch.reqs, self.batch_requests)):
+            if self._request(req.kv.req_pool_idx, req.rid) is not state:
+                raise RuntimeError("QSA P2 acceptance belongs to a different lease")
+            count = sum(index >= 0 for index in row)
+            # Top-1 EAGLE keeps a prefix of the chain. Its first input is
+            # already the target's token; only the second can be rejected.
+            if (
+                not 1 <= count <= width
+                or row[:count] != list(range(i * width, i * width + count))
+                or any(index != -1 for index in row[count:])
+            ):
+                raise RuntimeError(f"QSA P2 expected an accepted draft prefix, got {row}")
+            keep.append(count)
+
+        if graph:
+            self._commit_verify_graph(accept_indices)
+        for state, count in zip(self.batch_requests, keep):
+            if graph:
+                state.seq_len += count
+            else:
+                scratch = self.slots.verify_slice(state.lease)
+                for j in range(count):
+                    state.seq_len += 1
+                    destination = self.slots.ring_write_location(state.lease, state.seq_len)
+                    for li, (keys, values) in enumerate(zip(self.full.k_buffer, self.full.v_buffer)):
+                        keys[destination].copy_(keys[scratch.start + j])
+                        values[destination].copy_(values[scratch.start + j])
+                        if state.seq_len % 4 == 0:
+                            state._write_back_group(li)
+            state.decode_steps += 1
+            state.compressed_len.fill_(state.seq_len // 4)
+            self.record(
+                "verify_commit", state.lease,
+                accepted_drafts=count - 1, committed_length=state.seq_len,
+            )
+        self.verify_active = False
+        self.raw_write_locs = None
+        if graph:
+            self.graph_batch = None
+            self.verify_graph_replayed = False
+
+    def _commit_verify_graph(self, accept_indices):
+        miss_bytes = self.verify_cache.miss_bytes
+        if (self.strict or miss_bytes is not None) and self.verify_cache.errors.any().item():
+            raise RuntimeError("QSA P2 graph did not resolve every selected C4 record")
+        if miss_bytes is not None:
+            for layer, misses in zip(self.layer_ids, miss_bytes.tolist()):
+                for state in self.batch_requests:
+                    self.record(
+                        "verify_refetch", state.lease,
+                        layer=layer, h2d_bytes=misses[state.lease.slot],
+                    )
+        count = len(self.batch_requests)
+        done = self.verify_commit.commit(
+            self.batch_slots[:count],
+            self.graph_seq_lens[:count],
+            accept_indices,
+        )
+        for state in self.batch_requests:
+            state.verify_done = done
+
     def write_locations(self, logical_locs):
         if self.mode == "p2-resident":
             return logical_locs
@@ -1436,6 +1748,15 @@ class QSAHiSparseRuntime:
         return torch.arange(
             segment.start, segment.stop, dtype=torch.int64, device=self.device
         )
+
+    def prefill_staging_prefix(self, seq_len):
+        """Return the sole prefill lease's contiguous raw K/V range."""
+        if self.mode != "p2-offload":
+            return None
+        (state,) = self.batch_requests
+        if state.seq_len != seq_len:
+            raise RuntimeError("QSA staging prefix does not match the prefill batch")
+        return self.slots.staging_slice(state.lease, 0, seq_len)
 
     def handoff(self, req):
         state = self._request(req.kv.req_pool_idx, req.rid)
@@ -1477,8 +1798,22 @@ class QSAHiSparseRuntime:
                     # Preserve the accepted bounded handoff's buffer lifetime.
                     done.synchronize()
                     if self.strict and (
-                        not torch.equal(dst[:, :1024].reshape(-1, 1, 256), kb.cpu())
-                        or not torch.equal(dst[:, 1024:].reshape(-1, 1, 256), vb.cpu())
+                        not torch.equal(
+                            dst[:, : self.geometry.plane_bytes].reshape(
+                                -1,
+                                self.geometry.head_num,
+                                self.geometry.head_dim,
+                            ),
+                            kb.cpu(),
+                        )
+                        or not torch.equal(
+                            dst[:, self.geometry.plane_bytes :].reshape(
+                                -1,
+                                self.geometry.head_num,
+                                self.geometry.head_dim,
+                            ),
+                            vb.cpu(),
+                        )
                     ):
                         raise AssertionError("QSA P2 handoff K/V bytes differ")
                 if tail:
@@ -1501,7 +1836,7 @@ class QSAHiSparseRuntime:
                     "handoff_layer",
                     lease,
                     layer=lid,
-                    d2h_bytes=blocks * 2048,
+                    d2h_bytes=blocks * self.ITEM,
                     bytes_checked=self.strict,
                 )
             state.offloaded = True
@@ -1524,6 +1859,8 @@ class QSAHiSparseRuntime:
         return lease, done
 
     def after_store(self, layer, *, graph=False):
+        if getattr(self, "verify_active", False):
+            return  # Proposals close no committed group until EAGLE samples.
         if graph:
             from sglang_qsa_hisparse.hisparse.graph import close_c4
 
@@ -1549,6 +1886,10 @@ class QSAHiSparseRuntime:
 
     @profile_method("qsa.selected", nvtx_enabled=NVTX_OPERATIONS_ENABLED)
     def selected(self, layer, raw_indices, *, graph=False):
+        if getattr(self, "verify_active", False):
+            if graph:
+                return self._selected_verify_graph(layer, raw_indices)
+            return self._selected_verify(layer, raw_indices)
         from sglang.kernels.ops.kvcache.hisparse import load_cache_to_device_buffer_mla
 
         count = (
@@ -1584,13 +1925,13 @@ class QSAHiSparseRuntime:
                 shared["tokens"],
                 shared["host_locs"],
                 shared["device_locs"],
-                self.host_slabs.view(-1, 2048),
+                self.host_slabs.view(-1, self.ITEM),
                 shared["hot"],
                 self.out[:count],
                 self.row_slots,
                 self.batch_lens[:count],
                 shared["lru"],
-                2048,
+                self.ITEM,
                 512,
                 2048,
                 64,
@@ -1616,10 +1957,10 @@ class QSAHiSparseRuntime:
             )
         with operations_nvtx_range("qsa.indexed_unpack"):
             torch.index_select(
-                self.gathered.view(-1, 256),
+                self.gathered.view(-1, self.geometry.head_dim),
                 0,
-                self.indices[: count * 4096],
-                out=self.unpacked[:count].view(-1, 256),
+                self.indices[: count * self.geometry.index_width],
+                out=self.unpacked[:count].view(-1, self.geometry.head_dim),
             )
         if graph:
             from sglang_qsa_hisparse.hisparse.graph import finish_compact
@@ -1660,11 +2001,83 @@ class QSAHiSparseRuntime:
                     self.unpacked[row],
                     self.miss_count[row : row + 1],
                 )
+            if self.refetch_stats:
+                # Each actual hot-cache miss fetches one packed C4 record.
+                for state, misses in zip(
+                    self.batch_requests, self.miss_count[:count].tolist()
+                ):
+                    self.record(
+                        "decode_refetch",
+                        state.lease,
+                        layer=layer.layer_id,
+                        h2d_bytes=misses * self.ITEM,
+                    )
         return (
             self.compact[0].view(self.pool.dtype),
             self.compact[1].view(self.pool.dtype),
             self.compact_table,
             self.row_slots,
+        )
+
+    def _selected_verify_graph(self, layer, raw_indices):
+        count = self.graph_capture_size or len(self.graph_batch or ())
+        rows = count * self.verify_width
+        if count not in self.graph_batch_sizes or raw_indices.shape != (rows, 2051):
+            raise RuntimeError("QSA P2 selection does not match captured verify rows")
+        li = self.pool._transfer_full_attention_id(layer.layer_id)
+        self.verify_cache.gather(
+            li, raw_indices, self.batch_slots[:count], self.graph_seq_lens[:count],
+            self.real, self.full.k_buffer[li].view(torch.uint8),
+            self.full.v_buffer[li].view(torch.uint8), self.verify_ring_start,
+            self.verify_proposal_start, self.verify_compact, self.verify_table,
+        )
+        return (
+            self.verify_compact[0].view(self.pool.dtype),
+            self.verify_compact[1].view(self.pool.dtype),
+            self.verify_table[:rows],
+            self.verify_rows[:rows],
+        )
+
+    def _selected_verify(self, layer, raw_indices):
+        from sglang_qsa_hisparse.hisparse.speculative import gather_verify_kv
+
+        width = self.verify_width
+        rows = len(self.batch_requests) * width
+        if raw_indices.shape != (rows, 2051) or raw_indices.dtype != torch.int32:
+            raise RuntimeError("QSA P2 selection does not match target verify query rows")
+        li = self.pool._transfer_full_attention_id(layer.layer_id)
+        for i, state in enumerate(self.batch_requests):
+            scratch = self.slots.verify_slice(state.lease)
+            # The previous accepted group can still be copying to CPU. The
+            # eager gather reads host records on CPU before transferring them.
+            done = state.states[li]["done"]
+            if done is not None:
+                done.synchronize()
+            host_bytes = 0
+            for j in range(width):
+                row = i * width + j
+                positions, keys, values, nbytes = gather_verify_kv(
+                    raw_indices[row], state.seq_len + j + 1, state.seq_len,
+                    state.host[li],
+                    state.full.k_buffer[li].view(torch.uint8),
+                    state.full.v_buffer[li].view(torch.uint8),
+                    self.full.k_buffer[li][scratch].view(torch.uint8),
+                    self.full.v_buffer[li][scratch].view(torch.uint8),
+                )
+                start = row * 2052 + 1
+                end = start + positions.numel()
+                self.verify_compact[0, start:end].copy_(keys)
+                self.verify_compact[1, start:end].copy_(values)
+                self.verify_table[row, positions] = torch.arange(
+                    start, end, device=self.device, dtype=torch.int32
+                )
+                host_bytes += nbytes
+            self.record("verify_refetch", state.lease, layer=layer.layer_id, h2d_bytes=host_bytes)
+        return (
+            self.verify_compact[0].view(self.pool.dtype),
+            self.verify_compact[1].view(self.pool.dtype),
+            self.verify_table[:rows],
+            self.verify_rows[:rows],
         )
 
     def capture_decode(self, *args, **kwargs):
@@ -1697,6 +2110,8 @@ class QSAHiSparseRuntime:
             raise RuntimeError("QSA P2 release has no registered producer stream")
         terminal.record(self.producer_stream)
         events = [s["done"] for s in state.states if s["done"] is not None]
+        if getattr(state, "verify_done", None) is not None:
+            events.append(state.verify_done)
         if state.handoff_event is not None:
             events.append(state.handoff_event)
         self.slots.drain(state.lease, terminal, events)

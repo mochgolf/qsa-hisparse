@@ -17,7 +17,9 @@ from the modules the pinned ``qwen4_exp`` imports them from, so every name
 resolves to the same object as in the pinned module.
 """
 
+import os
 from contextlib import nullcontext
+from functools import partial
 from typing import Iterable, Optional, Set, Tuple
 
 import torch
@@ -28,11 +30,18 @@ from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.topk import (
+    TopKOutputFormat,
+    build_precomputed_topk_output,
+    can_postprocess_precomputed_topk,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import get_layer_id
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
@@ -47,13 +56,19 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_lora, get_parallel
 from sglang.srt.utils import logger
+from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels.ple_gather import (
     _gather_ple_embedding_from_pinned_kernel,
 )
-from sglang_qsa_hisparse.patches.model_compat.quantization import scoped
+from sglang_qsa_hisparse.patches.model_compat.quantization import (
+    ADA_DERIVED_WEIGHTS,
+    Qwen4AdaW4MoEMethod,
+    _use_ada_packed_linear,
+    scoped,
+)
 from sglang_qsa_hisparse.patching import patch
 
 _QWEN4_EXP = "sglang.srt.models.qwen4_exp"
@@ -61,6 +76,27 @@ _NGRAM = f"{_QWEN4_EXP}.Qwen4ExpNGramEmbedding"
 _PINNED_HOST = f"{_QWEN4_EXP}.Qwen4ExpPinnedHostEmbedding"
 _MODEL = f"{_QWEN4_EXP}.Qwen4ExpForConditionalGeneration"
 _PLE_TABLE = "sglang.srt.models.qwen4_exp_ple_table"
+_SERVING_CHAT = "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat"
+
+
+@patch(
+    f"{_SERVING_CHAT}._patch_reasoning_skip_special_tokens",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E09",
+    depends=(f"{_SERVING_CHAT}._process_messages",),
+    reason=(
+        "Qwen4 marks </think> as a special token. The qwen3 parser needs that "
+        "marker to end the reasoning field and route the remaining tokens to content."
+    ),
+)
+def _keep_qwen4_reasoning_markers(result, self, request):
+    if self.reasoning_parser != "qwen3" or not request.separate_reasoning:
+        return
+    config = self.tokenizer_manager.model_config.hf_config
+    text_config = getattr(config, "text_config", config)
+    if getattr(text_config, "source_model_type", None) == "qwen4_moe":
+        request.skip_special_tokens = False
 
 
 # E01, verbatim; H08 uses it as the default for stable.
@@ -212,45 +248,58 @@ class ForkQwen4ExpPinnedHostEmbedding:
             )
         for name in self._COPIED_ATTRIBUTES:
             setattr(self, name, getattr(embedding, name))
-        # The unquantized CUDA post-load hook is a no-op. Exclude this CPU-only
-        # table so the generic loader does not stage it back to GPU unnecessarily.
+        # This wrapper owns table placement and loading. The unquantized CUDA
+        # post-load hook has no additional work to perform here.
         self.quant_method = None
 
         source_weight = embedding.weight
-        host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
-            backend=backend,
-            table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
-        )
+        self.ple_row_scale_mode = bool(getattr(embedding, "ple_row_scale_mode", False))
+        if self.ple_row_scale_mode and os.environ.get("SGLANG_QSA_GPU_PLE") == "1":
+            device = embedding.weight_scale.device
+            if device.type != "cuda" or backend != "pinned":
+                raise ValueError(
+                    "GPU PLE requires a CUDA model and the pinned PLE configuration"
+                )
+            # Keep the same sharding, row scales, gather kernel and TP reduction.
+            table = torch.empty(
+                source_weight.shape, dtype=source_weight.dtype, device=device
+            )
+        else:
+            table = allocate_ple_host_table(
+                shape=source_weight.shape,
+                dtype=source_weight.dtype,
+                backend=backend,
+                table_dir=table_dir,
+                tag=(
+                    f"rows{self.shard_indices.org_vocab_start_index}"
+                    f"-{self.shard_indices.org_vocab_end_index}"
+                ),
+            )
         # Only the file backend has anything to prefetch (rows live on storage).
-        self._file_prefetcher = make_ple_file_prefetcher(host_table)
+        self._file_prefetcher = make_ple_file_prefetcher(table)
         # ... and only it needs its resident set bounded: a fault maps a whole
         # folio, so the mapping would otherwise creep towards the full table.
-        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
-        cpu_weight = nn.Parameter(host_table, requires_grad=False)
+        self._file_rss_trimmer = make_ple_file_rss_trimmer(table)
+        weight = nn.Parameter(table, requires_grad=False)
         for name, value in vars(source_weight).items():
-            setattr(cpu_weight, name, value)
-        cpu_weight.weight_loader = self.weight_loader
-        self.register_parameter("weight", cpu_weight)
+            setattr(weight, name, value)
+        weight.weight_loader = self.weight_loader
+        self.register_parameter("weight", weight)
         # The scale is tiny; keep it with the model instead of offloading it
         # with the table.
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
-        self.ple_row_scale_mode = bool(getattr(embedding, "ple_row_scale_mode", False))
         if self.ple_row_scale_mode:
+            row_scale = torch.full(
+                (source_weight.shape[0],),
+                float("nan"),
+                dtype=torch.bfloat16,
+                device=weight.device,
+            )
+            if not weight.is_cuda:
+                row_scale = row_scale.pin_memory()
             self.register_buffer(
                 "row_scale",
-                torch.full(
-                    (source_weight.shape[0],),
-                    float("nan"),
-                    dtype=torch.bfloat16,
-                    device="cpu",
-                ).pin_memory(),
+                row_scale,
                 persistent=False,
             )
         del embedding.weight
@@ -716,6 +765,10 @@ class ForkQwen4ExpForConditionalGeneration:
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        if os.environ.get("SGLANG_QSA_SM89_B1_PACKED_HC") == "1":
+            _pack_ada_hc_weights(self)
+        if os.environ.get("SGLANG_QSA_SM89_B1_FUSED_ROUTER") == "1":
+            _prepare_ada_routers(self)
         return loaded_params
 
 
@@ -769,7 +822,7 @@ patch(
         "model_compat: PLE offload construction with HiSparse unset. Scope "
         "(rule 9): the copy runs only when target_model_active(), otherwise the "
         "pinned method. Copy ForkQwen4ExpPinnedHostEmbedding.__init__ is the "
-        "reference's definition; mechanical edits: none."
+        "reference's definition with optional GPU placement for INT8-row tables."
     ),
 )(
     scoped(
@@ -814,10 +867,9 @@ patch(
         "model_compat: model loading with HiSparse unset. Scope (rule 9): the "
         "copy runs only when target_model_active(), otherwise the pinned method. "
         "Copy ForkQwen4ExpForConditionalGeneration.load_weights is the "
-        "reference's definition plus #38900's nonlocal warning state, which breaks "
-        "the nested loader's self-cycle and releases old parameter snapshots "
-        "before cyclic GC (RESOLVED E08); every global is imported from the module the "
-        "pinned qwen4_exp imports it from)."
+        "reference's definition with #38900's nonlocal warning state and optional "
+        "Ada HC and router preparation after loading. Every global is imported "
+        "from the module the pinned qwen4_exp imports it from."
     ),
 )(
     scoped(
@@ -825,3 +877,157 @@ patch(
         ForkQwen4ExpForConditionalGeneration.load_weights,
     )
 )
+
+
+@patch(
+    "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E08",
+    reason="Prepare the lossless Ada B1 layout after the native fused GDN weight is available.",
+)
+def _pack_ada_gdn_input_proj(result, self):
+    if (
+        os.environ.get("SGLANG_QSA_SM89_B1_PACKED_BF16") != "all"
+        or not scope.target_model_active()
+        or not _use_ada_packed_linear(self, ParallelLMHead)
+    ):
+        return
+    weight = self._fused_in_proj_weight
+    if (
+        weight is None
+        or weight.shape != (12352, 2048)
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+    ):
+        return
+
+    from sglang_qsa_hisparse.kernels.ada_packed_bf16 import pack_bf16_weight
+
+    self._qsa_packed_gdn_input = pack_bf16_weight(weight)
+    if not hasattr(self, "_qsa_native_gdn_input_proj"):
+        self._qsa_native_gdn_input_proj = self._forward_input_proj
+        self._forward_input_proj = partial(_ada_gdn_input_proj, self)
+    self._derived_weight_cache_error = ADA_DERIVED_WEIGHTS
+
+
+def _ada_gdn_input_proj(self, hidden_states):
+    weight = self._fused_in_proj_weight
+    if (
+        isinstance(hidden_states, torch.Tensor)
+        and hidden_states.shape == (1, 2048)
+        and hidden_states.device == weight.device
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and not torch.compiler.is_compiling()
+    ):
+        result = self._qsa_packed_gdn_input.linear(
+            hidden_states, configuration="2x4", block_k=512
+        )
+        width = self._fused_in_proj_qkvz_width
+        return result[:, :width], result[:, width:]
+    return self._qsa_native_gdn_input_proj(hidden_states)
+
+
+def _prepare_ada_routers(model):
+    parallel = get_parallel()
+    if (
+        parallel.tp_size != 1
+        or parallel.moe_ep_size != 1
+        or get_lora().enable_lora
+        or get_disagg().enable_pdmux
+        or get_exec().overlap.enable_two_batch_overlap
+        or _stable_hc()
+    ):
+        return
+    for module in model.modules():
+        if not isinstance(module, Qwen2MoeSparseMoeBlock):
+            continue
+        if not isinstance(module.experts.quant_method, Qwen4AdaW4MoEMethod):
+            continue
+        if module.enable_shared_expert_fusion or module.topk.enable_waterfill:
+            continue
+        config = module.topk.topk_config
+        if (
+            config.top_k != 8
+            or config.scoring_func != "softmax"
+            or not config.renormalize
+            or config.use_grouped_topk
+            or config.correction_bias is not None
+            or config.custom_routing_function is not None
+            or config.apply_routed_scaling_factor_on_output
+            or config.output_format not in (None, TopKOutputFormat.STANDARD)
+            or not can_postprocess_precomputed_topk(config)
+        ):
+            continue
+        weight = module.gate.weight
+        if (
+            weight.shape != (256, 2048)
+            or weight.dtype != torch.bfloat16
+            or not weight.is_cuda
+            or not weight.is_contiguous()
+            or torch.cuda.get_device_capability(weight.device) != (8, 9)
+            or hasattr(module, "_qsa_native_route_experts")
+        ):
+            continue
+        # All enabled graph replays run on the model runner's ordered forward
+        # stream. The counter is private to the layer and resets in the kernel.
+        module._qsa_router_counter = torch.zeros(
+            (), dtype=torch.int32, device=weight.device
+        )
+        module._qsa_native_route_experts = module._forward_router_experts
+        module._forward_router_experts = partial(_ada_route_experts, module)
+
+
+def _ada_route_experts(self, hidden_states, *, defer_finalize=False):
+    if (
+        defer_finalize
+        or hidden_states.shape != (1, 2048)
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.device != self.gate.weight.device
+        or not hidden_states.is_contiguous()
+        or torch.compiler.is_compiling()
+        or not get_is_capture_mode()
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return self._qsa_native_route_experts(hidden_states, defer_finalize=defer_finalize)
+
+    from sglang_qsa_hisparse.kernels.ada_router import fused_router_b1
+
+    weights, indices = fused_router_b1(
+        hidden_states, self.gate.weight, self._qsa_router_counter
+    )
+    topk = build_precomputed_topk_output(
+        weights, indices, self.topk.topk_config, self.topk.layer_id
+    )
+    return self.experts(hidden_states, topk)
+
+
+def _pack_ada_hc_weights(model):
+    if (
+        os.environ.get("SGLANG_QSA_SM89_B1_HC_MIX") != "1"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (8, 9)
+        or get_parallel().tp_size != 1
+        or _stable_hc()
+    ):
+        return
+
+    from sglang.srt.layers.hyperconnection import GatedResidual
+    from sglang_qsa_hisparse.kernels.ada_packed_bf16 import pack_bf16_weight
+
+    for module in model.modules():
+        if not isinstance(module, GatedResidual) or not hasattr(module, "input_mix_weight_down"):
+            continue
+        down, up = module.input_mix_weight_down.weight, module.input_mix_weight_up.weight
+        if (
+            down.shape == (256, 8192)
+            and up.shape == (8192, 256)
+            and down.dtype == up.dtype == torch.bfloat16
+            and down.is_cuda and up.is_cuda
+            and down.is_contiguous() and up.is_contiguous()
+        ):
+            down._qsa_packed_bf16 = pack_bf16_weight(down)
+            up._qsa_packed_bf16 = pack_bf16_weight(up)
+            module._derived_weight_cache_error = ADA_DERIVED_WEIGHTS

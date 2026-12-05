@@ -32,6 +32,7 @@ unless Q05 sets it.
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
@@ -280,6 +281,8 @@ def _init_compat_state(result, self, *args, **kwargs):
     self._fa2_graph_shape = None
     self._fa2_graph_unavailable = set()
     self._fa2_graph_active_logged = set()
+    self._qsa_split_decode_scratch = {}
+    self._qsa_direct_decode_scratch = {}
     if not hasattr(self, "qsa_hisparse"):
         self.qsa_hisparse = None
 
@@ -489,7 +492,16 @@ def forward_extend(
         sequence_lens, dtype=torch.int32, device=q.device
     )
     cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-    if self.qsa_hisparse is not None:
+    staging_prefix = getattr(self.qsa_hisparse, "prefill_staging_prefix", None)
+    staging = (
+        staging_prefix(sequence_lens[0])
+        if staging_prefix is not None and len(sequence_lens) == 1
+        else None
+    )
+    if staging is not None:
+        # P2 owns contiguous raw rows under a single prefill lease.
+        packed_k, packed_v = k_buffer[staging], v_buffer[staging]
+    elif self.qsa_hisparse is not None:
         req_indices = forward_batch.req_pool_indices.tolist()
         raw_slots = [
             self.qsa_hisparse.prefill_slots(req_indices[i], sequence_lens[i])
@@ -545,7 +557,8 @@ patch(
     ),
     reason=(
         "model_compat (both features; rule 2 copies the inert qsa_hisparse "
-        "branch): stores through _store_kv, gathers chunk-prefill raw slots via "
+        "branch): stores through _store_kv, uses a contiguous P2 staging view "
+        "when available, gathers other chunk-prefill raw slots via "
         "qsa_hisparse.prefill_slots, and passes the FP8 descales to the "
         "reference and chunk-prefill reads (production bdb935d70f). replace "
         "(125): mid-function call changes. The sparse GQA launchers (A03/A05) "
@@ -920,6 +933,49 @@ patch(
 # Q12: _forward_paged_attention ------------------------------------------------
 
 
+@lru_cache(maxsize=1)
+def _sm89_split_decode_enabled(device: torch.device) -> bool:
+    return (
+        os.environ.get("SGLANG_QSA_SM89_SPLIT_DECODE") == "1"
+        and torch.cuda.get_device_capability(device) == (8, 9)
+    )
+
+
+def _sm89_split_decode(backend, q, k, v, kv_indptr, scale):
+    from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+
+    rows, heads, dim = q.shape
+    splits = 32 if rows == 1 else 16
+    scratch_key = (q.shape, k.shape[0], splits)
+    scratch = backend._qsa_split_decode_scratch.get(scratch_key)
+    if scratch is None:
+        scratch = (
+            torch.arange(k.shape[0], dtype=torch.int32, device=q.device),
+            torch.full((rows,), splits, dtype=torch.int32, device=q.device),
+            torch.empty((rows, heads, splits, dim), dtype=torch.float32, device=q.device),
+            torch.empty((rows, heads, splits), dtype=torch.float32, device=q.device),
+        )
+        backend._qsa_split_decode_scratch[scratch_key] = scratch
+    indices, splits_per_row, partials, lse = scratch
+    output = torch.empty_like(q)
+    decode_attention_fwd(
+        q,
+        k,
+        v,
+        output,
+        kv_indptr,
+        indices,
+        partials,
+        lse,
+        splits_per_row,
+        splits,
+        scale,
+        1.0,
+        1.0,
+    )
+    return output
+
+
 def _forward_paged_attention(
     self,
     q: torch.Tensor,
@@ -977,9 +1033,54 @@ def _forward_paged_attention(
             trtllm_decode,
         )
 
+    batch, topk = topk_indices.shape
+    sequence_lens = metadata.sequence_lengths
+    verify_graph = (
+        getattr(self.qsa_hisparse, "verify_graph_enabled", False)
+        and metadata.is_cuda_graph
+        and forward_batch.forward_mode.is_target_verify()
+        and torch.cuda.get_device_capability(q.device) == (8, 9)
+        and q.dtype == torch.bfloat16
+    )
+    use_sm89_split = (
+        _sm89_split_decode_enabled(q.device)
+        and metadata.is_cuda_graph
+        and self.qsa_hisparse is None
+        and forward_batch.batch_size == 1
+        and 1 <= batch <= 4
+        and q.shape == (batch, 16, 256)
+        and k_buffer.shape[1:] == (2, 256)
+        and q.dtype == torch.bfloat16
+        and topk == 2051
+        and (
+            forward_batch.forward_mode.is_decode()
+            or self._is_speculative_paged_mode(forward_batch.forward_mode)
+        )
+    )
+    use_direct_kv = verify_graph or (
+        use_sm89_split and os.environ.get("SGLANG_QSA_SM89_DIRECT_KV") == "1"
+    )
+    if (
+        use_direct_kv
+        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+        and v_buffer.shape == k_buffer.shape
+        and k_buffer.is_contiguous()
+        and v_buffer.is_contiguous()
+        and req_table.stride(1) == 1
+        and row_req_indices.is_contiguous()
+        and sequence_lens.is_contiguous()
+    ):
+        from sglang_qsa_hisparse.kernels.ada_qsa_decode import direct_split_decode
+
+        k_scale, v_scale = self._kv_descales(layer, k_buffer.dtype)
+        with operations_nvtx_range("qsa.ada_direct_decode"):
+            output = direct_split_decode(
+                self, q.contiguous(), k_buffer, v_buffer, req_table, row_req_indices,
+                topk_indices, sequence_lens, k_scale, v_scale, layer.scaling,
+            )
+        return output.reshape(batch, -1)
+
     with operations_nvtx_range("qsa.fa2_metadata_scratch"):
-        batch, topk = topk_indices.shape
-        sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
             valid_counts = metadata.fa2_valid_counts
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
@@ -1061,6 +1162,11 @@ def _forward_paged_attention(
                 self._fa2_graph_active_logged.add(batch)
             output = self._fa2_graph_wrappers[batch].run(
                 q.contiguous(), packed_k[: batch * topk], packed_v[: batch * topk]
+            )
+        elif use_sm89_split and packed_k.dtype == torch.bfloat16:
+            # The compactor has applied the FP8 descales and QSA's causal mask.
+            output = _sm89_split_decode(
+                self, q.contiguous(), packed_k, packed_v, cu_seqlens_k, layer.scaling
             )
         else:
             flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
@@ -1335,13 +1441,33 @@ patch(
         "attribute at call time. v0.5.22's decode indexer (#43463) leaves short "
         "rows unscored and logits past a row's length unset when fast_topk "
         "selects; the fix keeps the pinned length <= k path and bounds every "
-        "rescan by the row length, so that contract holds. " + _FUNCTION_SCOPE
+        "rescan by the row length, so that contract holds. The optional Ada "
+        "one-row selector calls the same radix kernel if the parallel cutoff "
+        "leaves an ambiguous or oversized candidate set. " + _FUNCTION_SCOPE
     ),
 )
-def _fast_topk_keeps_overflow_candidates(original, *args, **kwargs):
+def _fast_topk_keeps_overflow_candidates(original, score, lengths, topk, row_starts=None):
     if scope.target_model_active():
-        return _plugin_fast_topk.fast_topk(*args, **kwargs)
-    return original(*args, **kwargs)
+        if (
+            os.environ.get("SGLANG_QSA_SM89_B1_PARALLEL_TOPK") == "1"
+            and topk == 512
+            and score.ndim == 2
+            and score.shape[0] == 1
+            and 16384 <= score.shape[1] <= 65536
+            and score.dtype == torch.float32
+            and score.is_cuda
+            and score.is_contiguous()
+            and torch.cuda.get_device_capability(score.device) == (8, 9)
+            and not (
+                get_context().is_config_namespace_published("exec")
+                and get_exec().deterministic.enable_deterministic_inference
+            )
+        ):
+            from sglang_qsa_hisparse.kernels.ada_qsa_topk import parallel_topk_512
+
+            return parallel_topk_512(score, lengths, row_starts)
+        return _plugin_fast_topk.fast_topk(score, lengths, topk, row_starts)
+    return original(score, lengths, topk, row_starts)
 
 
 # T04: QSAIndexerMetadata.decode_score_width ------------------------------------

@@ -410,17 +410,26 @@ def test_int8_ple_storage_mismatch_fails_only_for_the_target(compat, monkeypatch
 
 
 @pytest.mark.gpu
-def test_int8_row_scale_gather_matches_an_independent_reference(compat, target):
+@pytest.mark.parametrize("gpu_resident", [False, True], ids=["pinned", "device"])
+def test_int8_row_scale_gather_matches_an_independent_reference(
+    compat, target, monkeypatch, gpu_resident
+):
     from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 
     rows, dim, start = 6, 8, 10
     gen = torch.Generator().manual_seed(0)
     table = torch.randint(-127, 128, (rows, dim), dtype=torch.int8, generator=gen)
     scale = (torch.rand(rows, generator=gen) + 0.5).bfloat16()
+    if gpu_resident:
+        monkeypatch.setenv("SGLANG_QSA_GPU_PLE", "1")
+    else:
+        monkeypatch.delenv("SGLANG_QSA_GPU_PLE", raising=False)
     embedding = SimpleNamespace(
         quant_method=UnquantizedEmbeddingMethod(),
         weight=nn.Parameter(table.clone(), requires_grad=False),
-        weight_scale=torch.ones(1, dtype=torch.bfloat16),
+        weight_scale=torch.ones(
+            1, dtype=torch.bfloat16, device="cuda" if gpu_resident else "cpu"
+        ),
         ple_row_scale_mode=True,
         num_added_embeddings=0,
         quant_config=None,
@@ -441,13 +450,16 @@ def test_int8_row_scale_gather_matches_an_independent_reference(compat, target):
         num_org_embeddings_per_partition=rows,
         num_added_embeddings_per_partition=0,
     )
-    host = pinned_qwen4_exp.Qwen4ExpPinnedHostEmbedding(embedding)
-    assert host.weight.is_pinned() and host.row_scale.is_pinned()
-    assert bool(torch.isnan(host.row_scale).all())
-    host.weight.data.copy_(table)
-    host.row_scale.copy_(scale)
+    storage = pinned_qwen4_exp.Qwen4ExpPinnedHostEmbedding(embedding)
+    if gpu_resident:
+        assert storage.weight.is_cuda and storage.row_scale.is_cuda
+    else:
+        assert storage.weight.is_pinned() and storage.row_scale.is_pinned()
+    assert bool(torch.isnan(storage.row_scale).all())
+    storage.weight.data.copy_(table)
+    storage.row_scale.copy_(scale)
     ids = torch.tensor([[10, 15, 3], [12, 16, 11]])
-    out = host.gather(ids.cuda())
+    out = storage.gather(ids.cuda())
 
     local = (ids - start).clamp(0, rows - 1)
     expected = (table[local].float() * scale[local].float()[..., None]).bfloat16()

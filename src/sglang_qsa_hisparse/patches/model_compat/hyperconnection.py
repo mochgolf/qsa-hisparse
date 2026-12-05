@@ -16,6 +16,8 @@ without it the fork's predicate equals the pinned one, so the pinned predicate
 needs no hook.
 """
 
+import os
+
 import torch
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix
@@ -126,18 +128,41 @@ class ForkGatedResidual:
         "Fork adds keywords stable= and stable_splits=; stable=True launches the "
         "fixed-order split-K kernel (H03). Around: stable=True in target scope "
         "runs the plugin copy of the fork's fused_hc_mix "
-        "(sglang_qsa_hisparse.kernels.hc_mix.fused_hc_mix, verbatim); every other "
-        "call goes to the pinned function, which is identical to the fork's "
-        "non-stable branch. model_compat: stable HC under deterministic "
+        "(sglang_qsa_hisparse.kernels.hc_mix.fused_hc_mix, verbatim). The optional "
+        "single-row Ada path uses FP32 reductions without a grid barrier. "
+        "model_compat: stable HC under deterministic "
         "inference. Scope (rule 9): stable=True is passed only by H08's copy, "
         "and is honored only when target_model_active(). Upstream moved the "
         "module unchanged from sglang.srt.layers.hc_mix_triton (#41243)."
     ),
 )
-def _fused_hc_mix(original, *args, **kwargs):
-    if kwargs.get("stable") and scope.target_model_active():
-        return fork_hc_mix.fused_hc_mix(*args, **kwargs)
-    return original(*args, **kwargs)
+def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
+    if kwargs.get("stable"):
+        if scope.target_model_active():
+            return fork_hc_mix.fused_hc_mix(
+                hyper_input_normed, w_down, w_up, hc, hs, **kwargs
+            )
+    elif (
+        os.environ.get("SGLANG_QSA_SM89_B1_HC_MIX") == "1"
+        and scope.target_model_active()
+        and (hc, hs) == (4, 2048)
+        and hyper_input_normed.shape == (1, 8192)
+        and w_down.shape == (256, 8192)
+        and w_up.shape == (8192, 256)
+        and hyper_input_normed.dtype == w_down.dtype == w_up.dtype == torch.bfloat16
+        and hyper_input_normed.is_cuda
+        and hyper_input_normed.device == w_down.device == w_up.device
+        and torch.cuda.get_device_capability(hyper_input_normed.device) == (8, 9)
+        and fork_hc_mix.fused_hc_mix_supported(hyper_input_normed, w_down, w_up)
+    ):
+        packed_down = getattr(w_down, "_qsa_packed_bf16", None)
+        packed_up = getattr(w_up, "_qsa_packed_bf16", None)
+        if packed_down is not None and packed_up is not None:
+            return fork_hc_mix.fused_packed_hc_mix_sm89_b1(
+                hyper_input_normed, packed_down, packed_up
+            )
+        return fork_hc_mix.fused_hc_mix_sm89_b1(hyper_input_normed, w_down, w_up)
+    return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)
 
 
 @patch(
@@ -187,3 +212,42 @@ def _gated_residual_mix(original, self, hyper_input, normalized_input=None, *, s
         return original(self, hyper_input, normalized_input=normalized_input)
     mixed_input, residuals = ForkGatedResidual.mix(self, hyper_input, stable=True)
     return mixed_input, (*residuals, None)
+
+
+@patch(
+    f"{_GATED_RESIDUAL}.combine_and_normalize",
+    "around",
+    feature=MODEL_COMPAT,
+    row="H08",
+    reason="Fuse Ada B1 HC residual combination and the next grouped RMSNorm.",
+)
+def _gated_residual_combine_and_normalize(original, self, block_output, residuals, next_norm):
+    if (
+        os.environ.get("SGLANG_QSA_SM89_B1_HC_COMBINE") == "1"
+        and scope.target_model_active()
+        and (self.hc_count, self.hidden_size) == (4, 2048)
+        and next_norm is not None
+        and next_norm.group_size == 2048
+        and next_norm.weight.shape == (8192,)
+        and block_output.shape == (1, 2048)
+        and block_output.is_cuda
+        and torch.cuda.get_device_capability(block_output.device) == (8, 9)
+        and not torch.compiler.is_compiling()
+        and not _stable_hc()
+    ):
+        residual, normed, partials = residuals
+        injection = self.block_inject_weight.weight
+        weight = next_norm.weight
+        if (
+            partials is None
+            and residual.shape == normed.shape == (1, 8192)
+            and injection.shape == (4, 8192)
+            and all(
+                t.dtype == torch.bfloat16 and t.device == block_output.device and t.is_contiguous()
+                for t in (block_output, residual, normed, injection, weight)
+            )
+        ):
+            return fork_hc_mix.hc_combine_and_normalize_sm89_b1(
+                block_output, residual, normed, injection, weight, next_norm.variance_epsilon
+            )
+    return original(self, block_output, residuals, next_norm)

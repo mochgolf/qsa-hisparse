@@ -14,6 +14,7 @@ patched versions by HookRegistry's propagation.
 from __future__ import annotations
 
 import time
+from copy import copy
 
 from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler import (
@@ -53,6 +54,29 @@ SAME_GATE = (
     "TpModelWorker.register_hisparse_coordinator has no callers), so gating on "
     "`hisparse_coordinator is not None` is equivalent without the QSA runtime. "
 )
+
+
+def _snapshot_staged_draft_input(draft_input, row):
+    """Own one row of sync-prefill EAGLE state across HiSparse staging."""
+    if draft_input is None:
+        raise RuntimeError("QSA HiSparse staging has no EAGLE draft input")
+    snapshot = copy(draft_input)
+    for name in (
+        "topk_p",
+        "topk_index",
+        "draft_probs",
+        "hidden_states",
+        "dsa_topk_indices",
+        "bonus_tokens",
+    ):
+        value = getattr(draft_input, name, None)
+        if value is not None:
+            setattr(snapshot, name, value[row : row + 1].detach().clone())
+    # Synchronous V2 consumes concrete tensors directly. The relay handle is
+    # rebuilt only for overlap scheduling and must not survive this snapshot.
+    snapshot.future_indices = None
+    snapshot.future_dsa_topk_indices_available = False
+    return snapshot
 
 
 @patch(
@@ -258,6 +282,34 @@ def get_next_batch_to_run(
         ready_reqs = self.hisparse_coordinator.collect_ready_reqs()
         if len(ready_reqs) > 0:
             new_batch = self._build_hisparse_decode_batch(ready_reqs)
+            if (
+                not self.enable_overlap
+                and not self.spec_algorithm.is_none()
+                and getattr(
+                    self.hisparse_coordinator,
+                    "uses_qsa_hisparse_leases",
+                    False,
+                )
+            ):
+                staged_inputs = []
+                staged_states = []
+                for req in ready_reqs:
+                    state = self.hisparse_coordinator.adapter._request(
+                        req.kv.req_pool_idx, req.rid
+                    )
+                    draft_input = getattr(state, "staged_draft_input", None)
+                    if draft_input is None:
+                        raise RuntimeError(
+                            "QSA HiSparse staged decode lost its sync EAGLE input"
+                        )
+                    staged_inputs.append(draft_input)
+                    staged_states.append(state)
+                spec_info = staged_inputs[0]
+                for staged_input in staged_inputs[1:]:
+                    spec_info.merge_batch(staged_input)
+                new_batch.spec_info = spec_info
+                for state in staged_states:
+                    state.staged_draft_input = None
             self.running_reqs.join(new_batch.reqs)
             if running_batch.is_empty():
                 running_batch = new_batch
@@ -836,6 +888,23 @@ def process_batch_result_prefill(
                 elif not batch.decoding_reqs or req not in batch.decoding_reqs:
                     checkpoint_kv_cache(req, self.tree_cache)
                     if self.hisparse_coordinator is not None:
+                        if (
+                            not self.enable_overlap
+                            and not batch.spec_algorithm.is_none()
+                            and getattr(
+                                self.hisparse_coordinator,
+                                "uses_qsa_hisparse_leases",
+                                False,
+                            )
+                        ):
+                            state = self.hisparse_coordinator.adapter._request(
+                                req.kv.req_pool_idx, req.rid
+                            )
+                            state.staged_draft_input = (
+                                _snapshot_staged_draft_input(
+                                    result.next_draft_input, i
+                                )
+                            )
                         self.hisparse_coordinator.admit_request_into_staging(req)
 
                 if discard_finish_reason is None:
