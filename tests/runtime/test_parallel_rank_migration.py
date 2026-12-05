@@ -133,7 +133,8 @@ def _init_env(monkeypatch, tmp_path):
         "sglang.srt.model_executor.cuda_graph_config.cuda_graph_fully_disabled",
         lambda: True,
     )
-    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: None)
+    geometry = qsa_config.QSAHiSparseGeometry("legacy_tp2", 2, LAYER_COUNT, 1, 256)
+    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: geometry)
     monkeypatch.setattr(qsa_single, "validate_configuration", lambda *a, **k: None)
     monkeypatch.setattr(
         qsa_runtime.QSAHiSparseRuntime,

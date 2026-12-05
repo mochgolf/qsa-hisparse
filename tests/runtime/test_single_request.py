@@ -237,7 +237,10 @@ class TestQSAHiSparseSingleRequest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "CPU configuration boundary"),
             ):
                 adapter.__init__(
-                    SimpleNamespace(token_to_kv_pool=None, server_args=None), "offload"
+                    SimpleNamespace(
+                        token_to_kv_pool=SimpleNamespace(full_kv_pool=None), server_args=None
+                    ),
+                    "offload",
                 )
             self.assertEqual(adapter.observe, expected)
             self.assertEqual(adapter.strict, expected == "strict")

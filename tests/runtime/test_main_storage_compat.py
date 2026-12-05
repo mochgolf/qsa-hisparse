@@ -96,6 +96,7 @@ def test_typed_router_reads_the_runtime_request_ring_backing():
     adapter = SimpleNamespace(
         pool=pool, device="cpu", strict=True, capacity=128,
         copy_stream=None, slots=slots, full=raw, host_slabs=None,
+        layer_ids=[3],
     )
     lease = slots.acquire(1, 1, "route-test")
     state = _RequestCache(adapter, lease)

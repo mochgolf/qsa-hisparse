@@ -18,6 +18,7 @@ import torch
 
 import sglang_qsa_hisparse.hisparse.runtime as runtime_module
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
+from sglang_qsa_hisparse.hisparse.layout import QSAHiSparseGeometry
 from sglang_qsa_hisparse.hisparse.prefix import HostPrefixCache, token_bytes
 from sglang_qsa_hisparse.hisparse.slots import QSAHiSparseSlots
 
@@ -32,6 +33,7 @@ def make_runtime():
     a = Runtime.__new__(Runtime)
     a.mode, a.device, a.strict, a.path, a.rank = "p2-offload", "cpu", True, None, 0
     a.capacity, a.max_requests, a.layer_ids = 256, 2, [3, 7]
+    a.geometry = QSAHiSparseGeometry("legacy_tp2", 2, LAYERS, 1, 256)
     a.slots = QSAHiSparseSlots(a.capacity, 64, a.max_requests)
     rows = a.slots.raw_pool_size + 64
     a.full = SimpleNamespace(

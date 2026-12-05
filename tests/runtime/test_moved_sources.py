@@ -56,8 +56,20 @@ MOVED = {  # plugin module -> fork file
 # The fork's prefix_cache.py (N02) is replaced by a plugin-owned
 # UnifiedRadixCache subclass at v0.5.22 (P6-A; docs/phase6-prefix-design.md).
 REPLACED = {"prefix_cache.py"}
-PLUGIN_OWNED = {"depends.py", "image_identity.py", "image_request.py"} | REPLACED
-DIVERGED = ("prefix.py", "runtime.py")  # Track I (I-A)
+PLUGIN_OWNED = {
+    "depends.py",
+    "image_identity.py",
+    "image_request.py",
+    "speculative.py",
+    "speculative_graph.py",
+    "verify_graph_commit.py",
+} | REPLACED
+# Track I prefix changes and the Qwen4 geometry/staging changes. The exact
+# reference-to-plugin source diff is kept alongside this test.
+DIVERGED = (
+    "prefix.py", "runtime.py", "config.py", "coordinator.py",
+    "layout.py", "single_request.py", "slots.py",
+)
 TRACK_I_DIFF = Path(__file__).with_name("track_i.diff")
 PORTED = (
     "test_gather.py",
@@ -102,6 +114,29 @@ PIN_EDITS: dict[str, tuple[tuple[bytes, bytes], ...]] = {
             b"    def wait_for_pending_backup(self):\n",
         ),
     ),
+    "test_parallel_rank_migration.py": (
+        (
+            b'    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: None)\n',
+            b'    geometry = qsa_config.QSAHiSparseGeometry("legacy_tp2", 2, LAYER_COUNT, 1, 256)\n'
+            b'    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: geometry)\n',
+        ),
+    ),
+    "test_single_request.py": (
+        (
+            b'                    SimpleNamespace(token_to_kv_pool=None, server_args=None), "offload"\n',
+            b'                    SimpleNamespace(\n'
+            b'                        token_to_kv_pool=SimpleNamespace(full_kv_pool=None), server_args=None\n'
+            b'                    ),\n'
+            b'                    "offload",\n',
+        ),
+    ),
+    "test_runtime.py": (
+        (
+            b'        a.graph_failed_leases = set()\n        a.capacity = 2112\n',
+            b'        a.graph_failed_leases = set()\n        a.refetch_stats = False\n'
+            b'        a.capacity = 2112\n',
+        ),
+    ),
 }
 
 
@@ -135,7 +170,7 @@ def track_i_diff() -> str:
     for module in DIVERGED:
         fork = reference(module, MOVED[module]).decode().splitlines(keepends=True)
         ours = (PACKAGE / module).read_text().splitlines(keepends=True)
-        diff += difflib.unified_diff(fork, ours, f"fork/{module}", f"plugin/{module}")
+        diff += difflib.unified_diff(fork, ours, f"fork/{module}", f"plugin/{module}", n=0)
     return "".join(diff)
 
 

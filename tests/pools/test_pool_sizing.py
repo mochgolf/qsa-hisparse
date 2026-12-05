@@ -50,16 +50,17 @@ def fixed_bytes(requests):
     raw_staging = RAW_BYTES_PER_TOKEN * (staging_tokens(requests) + PAGE)  # + MHA page pad
     compressed_pad = LOGICAL_BYTES_PER_TOKEN * PAGE
     # Pending C4 ring: ``ratio`` BF16 index keys per lease and layer, plus
-    # three int64 values per ring slot.
-    ring = requests * RATIO * (INDEX_KV_HEADS * INDEX_HEAD_DIM * BF16_BYTES * LAYERS + 3 * 8)
+    # three int64 values per ring slot. Request-table row zero is also a
+    # real allocation for CUDA graph padding.
+    ring = (requests + 1) * RATIO * (INDEX_KV_HEADS * INDEX_HEAD_DIM * BF16_BYTES * LAYERS + 3 * 8)
     return raw_staging + compressed_pad + ring
 
 
 EXPECTED = {
     # requests: (staging tokens, fixed bytes); logical bytes/token is 768.
-    2: (262154, 1_611_141_312),
-    4: (262164, 1_611_227_520),
-    8: (262184, 1_611_399_936),
+    2: (262154, 1_611_153_696),
+    4: (262164, 1_611_239_904),
+    8: (262184, 1_611_412_320),
 }
 
 
@@ -196,6 +197,7 @@ class _QSAPool(_Recorded):
 def _build_kv_pool(requests, max_total_num_tokens):
     """Run the pinned ``_build_token_to_kv_pool`` with recording pool classes."""
     kvc = KVCacheConfigurator.__new__(KVCacheConfigurator)
+    kvc.server_args = SimpleNamespace(speculative_algorithm=None)
     kvc.is_draft_worker = False
     kvc.is_hybrid_swa = False
     kvc.use_mla_backend = False

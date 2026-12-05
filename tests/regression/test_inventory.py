@@ -96,7 +96,7 @@ def test_appendix_rows_are_inventory_rows():
     used = {row for _, _, row in appendix_a()}
     assert used, "Appendix A parsed empty"
     assert sorted(used - defined) == [], "Appendix A rows not defined in section 1"
-    assert sorted(defined - used) == [], "Section 1 rows that map no fork hunk"
+    assert defined - used == {"E09"}, "Unexpected plugin-only rows in section 1"
 
 
 @pytest.mark.parametrize(

@@ -26,6 +26,7 @@ import json
 import pkgutil
 import sys
 import traceback
+from types import SimpleNamespace
 
 MARKER = "QSA_SCOPE_PROBE "
 SELFTEST = {
@@ -73,7 +74,21 @@ def check(spec, live) -> str | None:
     args = sentinel_args(original)
     if spec.hook_type == "after":
         result = object()
+        if spec.row == "E09":
+            # Use qwen3 parsing on the probe's non-Qwen4 model. Verify the
+            # after hook leaves the request itself as well as its result alone.
+            args = (
+                SimpleNamespace(
+                    reasoning_parser="qwen3",
+                    tokenizer_manager=SimpleNamespace(
+                        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="llama"))
+                    ),
+                ),
+                SimpleNamespace(separate_reasoning=True, skip_special_tokens=True),
+            )
         returned = spec.hook(result, *args)
+        if spec.row == "E09" and not args[1].skip_special_tokens:
+            return "reasoning hook modified the request for a non-Qwen4 model"
         if returned is None or returned is result:
             return None
         return f"after hook returned {returned!r} instead of the original result"

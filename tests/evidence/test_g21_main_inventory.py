@@ -25,10 +25,12 @@ def test_main_inventory_preserves_previous_outcomes_and_exact_skip(evidence):
     }
 
 
-def test_main_inventory_matches_cpu_collection_of_every_planned_file(evidence):
+def test_main_inventory_matches_cpu_collection_of_every_planned_file(evidence, monkeypatch):
     outcomes = evidence("pytest_outcomes")
     run_g21 = evidence("run_g21")
     pin = Path(sglang.__file__).resolve().parents[2]
+    # A Git worktree can use the pinned checkout from another directory.
+    monkeypatch.setattr(run_g21.run_g2, "PIN_ROOT", pin)
     plans, _ = run_g21.plan("plugin", Path("/unused-output"))
     planned_files = {
         step: (cwd, [arg for arg in argv if arg.endswith(".py") and not arg.endswith("plugin_probe.py")])
