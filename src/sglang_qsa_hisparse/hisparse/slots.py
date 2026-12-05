@@ -16,13 +16,21 @@ class QSAHiSparseLease:
 
 
 class QSAHiSparseSlots:
-    def __init__(self, staging_tokens: int, page_size: int, max_requests: int):
+    def __init__(
+        self,
+        staging_tokens: int,
+        page_size: int,
+        max_requests: int,
+        *,
+        verify_width: int = 0,
+    ):
         if (
             page_size < 4
             or page_size % 4
             or staging_tokens <= 0
             or staging_tokens % page_size
             or not 1 <= max_requests <= 8
+            or verify_width < 0
         ):
             raise ValueError(
                 "QSA P2 needs page-aligned C4 staging and at most eight leases"
@@ -30,6 +38,7 @@ class QSAHiSparseSlots:
         self.staging_tokens = staging_tokens
         self.page_size = page_size
         self.max_requests = max_requests
+        self.verify_width = verify_width
         self.active = {}
         self.phases = {}
         self.last_generation = {}
@@ -39,8 +48,9 @@ class QSAHiSparseSlots:
     @property
     def raw_pool_size(self):
         # MHA adds page_size padding. Staging occupies [page_size, size+page_size).
-        # Each lease has a padding row followed by C4 members 1..4.
-        return self.staging_tokens + 5 * self.max_requests
+        # Each lease has a padding row followed by C4 members 1..4. Verify
+        # rows live after all committed rings so a proposal cannot wrap one.
+        return self.staging_tokens + (5 + self.verify_width) * self.max_requests
 
     def acquire(self, req_pool_idx: int, generation: int, rid: str):
         if req_pool_idx <= 0 or generation <= 0 or not rid:
@@ -87,6 +97,18 @@ class QSAHiSparseSlots:
         if not 1 <= seq_len <= self.staging_tokens:
             raise ValueError("QSA decode length exceeds request capacity")
         return self.ring_slice(lease).start + 1 + (seq_len - 1) % 4
+
+    def verify_slice(self, lease):
+        self.require(lease, "decode")
+        if not self.verify_width:
+            raise RuntimeError("QSA lease has no speculative KV backing")
+        start = (
+            self.page_size
+            + self.staging_tokens
+            + 5 * self.max_requests
+            + self.verify_width * lease.slot
+        )
+        return slice(start, start + self.verify_width)
 
     def begin_handoff(self, lease):
         self.require(lease, "prefill")

@@ -121,8 +121,21 @@ class QSAHiSparseCoordinator:
             self.adapter.slots.require(state.lease, "decode")
 
     def allocate_spec_scratch(self, req_pool_indices):
-        # Speculative-decoding scratch (#37771); QSA P2 runs without speculation.
+        # QSA proposal scratch is preallocated with each physical lease.
         return
+
+    def prepare_spec_verify(self, batch):
+        # Keep logical IDs for QSA index-K. The target backend selects physical
+        # proposal rows when it initializes verify metadata.
+        if not self.adapter.verify_width:
+            raise RuntimeError("QSA P2 has no speculative KV backing")
+
+    def commit_spec_accept_tokens(self, batch, accept_indices):
+        if getattr(self.adapter, "verify_graph_enabled", False):
+            with self.adapter.graph_replay_scope():
+                self.adapter.commit_verify(batch, accept_indices)
+        else:
+            self.adapter.commit_verify(batch, accept_indices)
 
     def wait_for_pending_backup(self):
         # Each request/layer waits its own writeback in the shared V3 algorithms.

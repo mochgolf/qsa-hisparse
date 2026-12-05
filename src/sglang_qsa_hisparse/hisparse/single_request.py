@@ -18,6 +18,7 @@ from sglang_qsa_hisparse.hisparse.config import (
     validate_configuration,
 )
 from sglang_qsa_hisparse.hisparse.layout import (
+    geometry_from_full_pool,
     pack_c4,
     stage_short_prefix,
     unpack_index,
@@ -40,6 +41,15 @@ class QSAHiSparseSingleRequest:
     def prefill_slots(self, req_idx, seq_len):
         return self.req_table[req_idx, :seq_len].long()
 
+    def _geometry(self):
+        geometry = getattr(self, "geometry", None)
+        if geometry is not None:
+            return geometry
+        return geometry_from_full_pool(
+            self.full,
+            getattr(getattr(self, "pool", None), "full_layer_nums", 12),
+        )
+
     def __init__(self, runner, mode):
         if mode not in ("resident", "offload"):
             raise ValueError("SGLANG_QSA_HISPARSE_V3 must be resident or offload")
@@ -51,6 +61,7 @@ class QSAHiSparseSingleRequest:
         if capture and not self.strict:
             raise ValueError("QSA V3 light observation cannot enable tensor capture")
         self.pool = runner.token_to_kv_pool
+        self.full = self.pool.full_kv_pool
         validate_configuration(runner.server_args, self.pool)
         from sglang.srt.model_executor.cuda_graph_config import (
             cuda_graph_fully_disabled,
@@ -62,7 +73,6 @@ class QSAHiSparseSingleRequest:
             raise ValueError("QSA V3 requires one shared prefill/decode backend")
         self.runner, self.mode = runner, mode
         self.device = self.pool.device
-        self.full = self.pool.full_kv_pool
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
         if (
@@ -79,6 +89,10 @@ class QSAHiSparseSingleRequest:
         if self.capacity != 262144:
             raise ValueError("QSA V3 requires request-table capacity >=262144")
         self.layer_ids = list(self.pool.full_attention_layer_id_mapping)
+        self.geometry = geometry_from_full_pool(
+            self.full, getattr(self.pool, "full_layer_nums", 12)
+        )
+        self.ITEM = self.geometry.item_bytes
         self.rank = parallel_tp_rank()
         self.copy_stream = torch.cuda.Stream(device=self.device)
         self.owner = None
@@ -115,7 +129,11 @@ class QSAHiSparseSingleRequest:
         host_alloc_start = time.monotonic()
         if self.mode == "offload":
             self.host_slab = torch.empty(
-                (12, (self.capacity + 3) // 4, self.ITEM),
+                (
+                    self.geometry.layer_count,
+                    (self.capacity + 3) // 4,
+                    self.ITEM,
+                ),
                 dtype=torch.uint8,
                 pin_memory=True,
             )
@@ -324,12 +342,28 @@ class QSAHiSparseSingleRequest:
                 copy_ms += copy_begin.elapsed_time(done)
                 # Independent source slices, not unpacking the candidate pack.
                 if self.strict:
-                    if not torch.equal(dst[:, :1024].reshape(-1, 1, 256), kb.cpu()):
+                    geometry = self._geometry()
+                    if not torch.equal(
+                        dst[:, : geometry.plane_bytes].reshape(
+                            -1, geometry.head_num, geometry.head_dim
+                        ),
+                        kb.cpu(),
+                    ):
                         raise AssertionError("handoff K bytes differ")
-                    if not torch.equal(dst[:, 1024:].reshape(-1, 1, 256), vb.cpu()):
+                    if not torch.equal(
+                        dst[:, geometry.plane_bytes :].reshape(
+                            -1, geometry.head_num, geometry.head_dim
+                        ),
+                        vb.cpu(),
+                    ):
                         raise AssertionError("handoff V bytes differ")
             # The existing store_cache writer skips reserved padding slot 0.
-            ring_k = torch.zeros((5, 1, 256), dtype=k.dtype, device=self.device)
+            geometry = self._geometry()
+            ring_k = torch.zeros(
+                (5, geometry.head_num, geometry.head_dim),
+                dtype=k.dtype,
+                device=self.device,
+            )
             ring_v = torch.zeros_like(ring_k)
             if tail:
                 ring_k[1 : 1 + tail].copy_(
@@ -348,20 +382,31 @@ class QSAHiSparseSingleRequest:
             self.record(
                 "handoff_layer",
                 layer=lid,
-                source_bytes=prompt_len * 512,
+                source_bytes=prompt_len * geometry.token_bytes,
                 d2h_bytes=blocks * self.ITEM,
                 d2h_event_ms=copy_ms,
                 bytes_checked=self.strict,
             )
         self.full._init_data_ptrs_and_strides()
         self.raw_released = True
-        self.indices = unpack_index(self.device)
-        self.gathered = torch.empty((512, 2048), dtype=torch.uint8, device=self.device)
+        geometry = self._geometry()
+        self.indices = unpack_index(
+            self.device,
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+        )
+        self.gathered = torch.empty(
+            (512, self.ITEM), dtype=torch.uint8, device=self.device
+        )
         self.unpacked = torch.empty(
-            (2, 2048, 1, 256), dtype=torch.uint8, device=self.device
+            (2, 2048, geometry.head_num, geometry.head_dim),
+            dtype=torch.uint8,
+            device=self.device,
         )
         self.compact = torch.zeros(
-            (2, 2052, 1, 256), dtype=torch.uint8, device=self.device
+            (2, 2052, geometry.head_num, geometry.head_dim),
+            dtype=torch.uint8,
+            device=self.device,
         )
         self.compact_table = torch.zeros(
             (1, self.capacity), dtype=torch.int32, device=self.device
@@ -418,15 +463,22 @@ class QSAHiSparseSingleRequest:
     def after_store(self, layer):
         if not self.offloaded or self.seq_len % 4:
             return
-        li = self.pool._transfer_full_attention_id(layer.layer_id)
+        self._write_back_group(self.pool._transfer_full_attention_id(layer.layer_id))
+
+    def _write_back_group(self, li):
         state = self.states[li]
         if state["generation"] != self.generation:
             raise RuntimeError("stale QSA V3 writeback state")
         if state["done"] is not None:
             torch.cuda.current_stream(self.device).wait_event(state["done"])
         hot = state["hot"][self.HOT]
-        hot[:1024].copy_(self.full.k_buffer[li][1:5].view(torch.uint8).reshape(-1))
-        hot[1024:].copy_(self.full.v_buffer[li][1:5].view(torch.uint8).reshape(-1))
+        plane_bytes = self._geometry().plane_bytes
+        hot[:plane_bytes].copy_(
+            self.full.k_buffer[li][1:5].view(torch.uint8).reshape(-1)
+        )
+        hot[plane_bytes:].copy_(
+            self.full.v_buffer[li][1:5].view(torch.uint8).reshape(-1)
+        )
         block = self.seq_len // 4 - 1
         if block < self.HOT:
             state["hot"][block].copy_(hot)
@@ -471,7 +523,7 @@ class QSAHiSparseSingleRequest:
                 self.zero_req.long(),
                 self.compressed_len,
                 state["lru"],
-                2048,
+                self.ITEM,
                 512,
                 2048,
                 64,
@@ -487,10 +539,10 @@ class QSAHiSparseSingleRequest:
             )
         with operations_nvtx_range("qsa.indexed_unpack"):
             torch.index_select(
-                self.gathered.view(-1, 256),
+                self.gathered.view(-1, self._geometry().head_dim),
                 0,
                 self.indices,
-                out=self.unpacked.view(-1, 256),
+                out=self.unpacked.view(-1, self._geometry().head_dim),
             )
         self.finish_selected(
             layer, raw_indices, blocks, self.unpacked, state["miss_count"]
@@ -558,9 +610,14 @@ class QSAHiSparseSingleRequest:
             if state["done"] is not None:
                 state["done"].synchronize()
             expected = self.host[li].index_select(0, ids)
+            geometry = self._geometry()
             ek, ev = (
-                expected[:, :1024].reshape(-1, 1, 256),
-                expected[:, 1024:].reshape(-1, 1, 256),
+                expected[:, : geometry.plane_bytes].reshape(
+                    -1, geometry.head_num, geometry.head_dim
+                ),
+                expected[:, geometry.plane_bytes :].reshape(
+                    -1, geometry.head_num, geometry.head_dim
+                ),
             )
             if not torch.equal(
                 compact[0, 1 : 1 + selected].cpu(), ek
@@ -595,9 +652,9 @@ class QSAHiSparseSingleRequest:
             self.record(
                 "selected_check",
                 layer=layer.layer_id,
-                bytes_checked=selected * 512,
+                bytes_checked=selected * geometry.token_bytes,
                 tail=tail,
-                tail_bytes_checked=tail * 512,
+                tail_bytes_checked=tail * geometry.token_bytes,
                 mapping_checked=True,
                 page_boundary=self.seq_len % 64 == 0,
                 latest_writeback_event_ms=(

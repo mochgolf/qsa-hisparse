@@ -79,7 +79,20 @@ COPIES = [
         "sglang/srt/layers/quantization/auto_round.py",
         "AutoRoundConfig.apply_gptq_quant_layer",
         "292216b3bc7d69c628e2778d1a595037f8b3fe982ace5beaee64ce2d99e92181",
-        [],
+        [
+            (
+                "",
+                "                if _use_ada_packed_linear(layer, ParallelLMHead):\n"
+                "                    return Qwen4AdaPackedLinearMethod(\n"
+                "                        is_head=isinstance(layer, ParallelLMHead)\n"
+                "                    )\n",
+            ),
+            (
+                "",
+                '                if os.environ.get("SGLANG_QSA_SM89_B1_W4_MOE") == "1":\n'
+                "                    return Qwen4AdaW4MoEMethod(quant_args_marlin)\n",
+            ),
+        ],
     ),
     (
         hc_mix,
@@ -135,7 +148,105 @@ COPIES = [
         QWEN4_EXP,
         "Qwen4ExpPinnedHostEmbedding.__init__",
         "701cb7b2abbeade144faf3358489cc6c2dd7d24bdbbe718958981bd9cbca19cc",
-        [],
+        [
+            (
+                '            setattr(self, name, getattr(embedding, name))\n'
+                '        # The unquantized CUDA post-load hook is a no-op. Exclude this CPU-only\n'
+                '        # table so the generic loader does not stage it back to GPU unnecessarily.\n'
+                '        self.quant_method = None\n',
+                '            setattr(self, name, getattr(embedding, name))\n'
+                '        # This wrapper owns table placement and loading. The unquantized CUDA\n'
+                '        # post-load hook has no additional work to perform here.\n'
+                '        self.quant_method = None\n',
+            ),
+            (
+                '        source_weight = embedding.weight\n'
+                '        host_table = allocate_ple_host_table(\n'
+                '            shape=source_weight.shape,\n'
+                '            dtype=source_weight.dtype,\n'
+                '            backend=backend,\n'
+                '            table_dir=table_dir,\n'
+                '            # Each TP rank holds a different vocabulary shard of the same shape.\n'
+                '            tag=(\n'
+                '                f"rows{self.shard_indices.org_vocab_start_index}"\n'
+                '                f"-{self.shard_indices.org_vocab_end_index}"\n'
+                '            ),\n'
+                '        )\n'
+                '        # Only the file backend has anything to prefetch (rows live on storage).\n'
+                '        self._file_prefetcher = make_ple_file_prefetcher(host_table)\n'
+                '        # ... and only it needs its resident set bounded: a fault maps a whole\n'
+                '        # folio, so the mapping would otherwise creep towards the full table.\n'
+                '        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)\n'
+                '        cpu_weight = nn.Parameter(host_table, requires_grad=False)\n'
+                '        for name, value in vars(source_weight).items():\n'
+                '            setattr(cpu_weight, name, value)\n'
+                '        cpu_weight.weight_loader = self.weight_loader\n'
+                '        self.register_parameter("weight", cpu_weight)\n'
+                '        # The scale is tiny; keep it with the model instead of offloading it\n',
+                '        source_weight = embedding.weight\n'
+                '        self.ple_row_scale_mode = bool(getattr(embedding, "ple_row_scale_mode", False))\n'
+                '        if self.ple_row_scale_mode and os.environ.get("SGLANG_QSA_GPU_PLE") == "1":\n'
+                '            device = embedding.weight_scale.device\n'
+                '            if device.type != "cuda" or backend != "pinned":\n'
+                '                raise ValueError(\n'
+                '                    "GPU PLE requires a CUDA model and the pinned PLE configuration"\n'
+                '                )\n'
+                '            # Keep the same sharding, row scales, gather kernel and TP reduction.\n'
+                '            table = torch.empty(\n'
+                '                source_weight.shape, dtype=source_weight.dtype, device=device\n'
+                '            )\n'
+                '        else:\n'
+                '            table = allocate_ple_host_table(\n'
+                '                shape=source_weight.shape,\n'
+                '                dtype=source_weight.dtype,\n'
+                '                backend=backend,\n'
+                '                table_dir=table_dir,\n'
+                '                tag=(\n'
+                '                    f"rows{self.shard_indices.org_vocab_start_index}"\n'
+                '                    f"-{self.shard_indices.org_vocab_end_index}"\n'
+                '                ),\n'
+                '            )\n'
+                '        # Only the file backend has anything to prefetch (rows live on storage).\n'
+                '        self._file_prefetcher = make_ple_file_prefetcher(table)\n'
+                '        # ... and only it needs its resident set bounded: a fault maps a whole\n'
+                '        # folio, so the mapping would otherwise creep towards the full table.\n'
+                '        self._file_rss_trimmer = make_ple_file_rss_trimmer(table)\n'
+                '        weight = nn.Parameter(table, requires_grad=False)\n'
+                '        for name, value in vars(source_weight).items():\n'
+                '            setattr(weight, name, value)\n'
+                '        weight.weight_loader = self.weight_loader\n'
+                '        self.register_parameter("weight", weight)\n'
+                '        # The scale is tiny; keep it with the model instead of offloading it\n',
+            ),
+            (
+                '        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)\n'
+                '        self.ple_row_scale_mode = bool(getattr(embedding, "ple_row_scale_mode", False))\n'
+                '        if self.ple_row_scale_mode:\n'
+                '            self.register_buffer(\n'
+                '                "row_scale",\n'
+                '                torch.full(\n'
+                '                    (source_weight.shape[0],),\n'
+                '                    float("nan"),\n'
+                '                    dtype=torch.bfloat16,\n'
+                '                    device="cpu",\n'
+                '                ).pin_memory(),\n'
+                '                persistent=False,\n',
+                '        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)\n'
+                '        if self.ple_row_scale_mode:\n'
+                '            row_scale = torch.full(\n'
+                '                (source_weight.shape[0],),\n'
+                '                float("nan"),\n'
+                '                dtype=torch.bfloat16,\n'
+                '                device=weight.device,\n'
+                '            )\n'
+                '            if not weight.is_cuda:\n'
+                '                row_scale = row_scale.pin_memory()\n'
+                '            self.register_buffer(\n'
+                '                "row_scale",\n'
+                '                row_scale,\n'
+                '                persistent=False,\n',
+            ),
+        ],
     ),
     (
         qwen4_exp,

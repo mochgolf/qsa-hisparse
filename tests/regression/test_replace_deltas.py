@@ -103,9 +103,33 @@ RESOLVED: dict[str, str] = {
         "input-restaging bookkeeping and _init_replay_attn_metadata. Keep "
         "the entire upstream body and its staging/skip_slots behavior; insert "
         "the QSA prepare immediately before fill_from after early-stage "
-        "resolution, retain the external-preplanning rejection and guard "
-        "num_real_reqs.fill_. Production's prepare insertion at this same "
-        "fill_from boundary conflicts with the new staging statements."
+        "resolution, retain external-preplanning rejection for plain QSA "
+        "decode and guard num_real_reqs.fill_. EAGLE verify binds its leases "
+        "at G03 after native preplanning."
+    ),
+    "B03": (
+        "Snapshot each row of synchronous EAGLE draft state before admitting "
+        "the request to staging, where the original batch buffers can be reused."
+    ),
+    "S04": (
+        "Restore staged EAGLE inputs in admission order before joining the "
+        "requests to the pinned scheduler's running-request registry."
+    ),
+    "E06": (
+        "Keep the existing INT8-row table layout and optionally place the "
+        "table and row scales on CUDA. The default still uses host storage."
+    ),
+    "K02": (
+        "Keep the EAGLE draft QSA pool native and allocate target proposal "
+        "scratch with the target's P2 staging pool."
+    ),
+    "Q12": (
+        "Add an opt-in SM89 single-row sparse attention path. The supported "
+        "KV layout, mask and fallback are guarded before dispatch."
+    ),
+    "Z03": (
+        "Add opt-in Ada packed dense and W4 expert methods to the existing "
+        "AutoRound dispatch, retaining the default quantization paths."
     ),
     "A05": (
         "Main #45753 adds max_q to avoid a host sync in CP calls. The plugin "

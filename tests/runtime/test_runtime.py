@@ -719,6 +719,7 @@ class TestQSAHiSparseRuntime(unittest.TestCase):
             "strict",
         )
         a.graph_failed_leases = set()
+        a.refetch_stats = False
         a.capacity = 2112
         a.max_requests = 2
         a.slots = QSAHiSparseSlots(a.capacity, 64, 2)

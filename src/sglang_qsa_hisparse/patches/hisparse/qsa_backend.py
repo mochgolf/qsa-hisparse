@@ -75,6 +75,15 @@ attach_value(
 )
 def _attach_hisparse_runtime(result, self, runner=None):
     if runner is not None and os.environ.get("SGLANG_QSA_HISPARSE_V3"):
+        mode = os.environ["SGLANG_QSA_HISPARSE_V3"]
+        # P2 leases route the target's full KV through a bounded staging arena.
+        # EAGLE's draft runner shares the target logical allocator but writes
+        # into its own native QSA pool, so attaching the target runtime there
+        # would give draft writes the wrong physical address space.
+        if mode in ("p2-offload", "p2-resident") and getattr(
+            runner, "is_draft_worker", False
+        ):
+            return
         # The runtime relies on the model_compat bodies, which run only for
         # the target model (rule 9); other models are unsupported.
         if not scope.target_model_active():
@@ -84,7 +93,6 @@ def _attach_hisparse_runtime(result, self, runner=None):
             )
         from sglang_qsa_hisparse.hisparse.single_request import QSAHiSparseSingleRequest
 
-        mode = os.environ["SGLANG_QSA_HISPARSE_V3"]
         if mode in ("p2-offload", "p2-resident"):
             from sglang_qsa_hisparse.hisparse.runtime import QSAHiSparseRuntime
 

@@ -108,6 +108,8 @@ def test_qsa_prefill_joins_running_only_after_host_ready():
         scheduler_stage_metrics=None,
         invariant_checker=checker,
         _pending_chunked_abort_req=None,
+        enable_overlap=False,
+        spec_algorithm=SimpleNamespace(is_none=lambda: True),
         enable_hierarchical_cache=False,
         enable_hicache_storage=False,
         enable_unified_cache_external_linker=False,

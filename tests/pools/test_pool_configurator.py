@@ -54,7 +54,7 @@ class TestDefaultConfigurator(unittest.TestCase):
         raw_cell_size = 12 * 2 * 256
         qsa_cell_size = 12 * 128 * 2 // 4
         raw_pool_size = 262144 + 5 * 4
-        ring_slots = 4 * 4
+        ring_slots = (4 + 1) * 4  # Includes request-table row zero.
         ring_bytes = ring_slots * (128 * 2 * 12 + 3 * 8)
         fixed_bytes = (
             raw_cell_size * (raw_pool_size + 64)

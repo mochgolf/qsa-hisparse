@@ -1,4 +1,4 @@
-"""Stable (fixed-order split-K) HC mix, copied from the fork (inventory H03, H05, H06).
+"""Stable HC mix from the fork and a single-row Ada inference path.
 
 Verbatim from fork ``python/sglang/srt/layers/hc_mix_triton.py`` at ee8fe158d6
 (upstream moved the module unchanged to ``sglang.kernels.ops.gemm.hc_mix``,
@@ -21,6 +21,177 @@ from sglang.kernels.ops.gemm.hc_mix import (
     _grid_barrier,
     _hc_mix_persistent_kernel,
 )
+
+
+@triton.jit
+def _packed_hc_up_mix(
+    base_ptr,
+    deltas_ptr,
+    min_exp_ptr,
+    fallback_index_ptr,
+    fallback_values_ptr,
+    t_ptr,
+    x_ptr,
+    out_ptr,
+    HC_C: tl.constexpr,
+    HS_C: tl.constexpr,
+    K_C: tl.constexpr,
+    TILE_K_C: tl.constexpr,
+    INV_HC: tl.constexpr,
+    FALLBACK_SENTINEL: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+):
+    """Decode four packed HC up rows and fuse sigmoid and four-way mix."""
+    j = tl.program_id(0) * BLOCK_J + tl.arange(0, BLOCK_J)
+    h = tl.arange(0, HC_C)
+    lanes = tl.arange(0, TILE_K_C)
+    row_valid = j < HS_C
+    rows = h[:, None] * HS_C + j[None, :]
+    accumulator = tl.zeros((HC_C, BLOCK_J), dtype=tl.float32)
+
+    for k_tile in range(0, K_C // TILE_K_C):
+        tile_ids = rows * (K_C // TILE_K_C) + k_tile
+        base = tl.load(
+            base_ptr + tile_ids[:, :, None] * TILE_K_C + lanes[None, None, :],
+            mask=row_valid[None, :, None],
+            other=0,
+        ).to(tl.int32)
+        packed_delta = tl.load(
+            deltas_ptr
+            + tile_ids[:, :, None] * (TILE_K_C // 2)
+            + (lanes[None, None, :] // 2),
+            mask=row_valid[None, :, None],
+            other=0,
+        ).to(tl.int32)
+        exponent_delta = tl.where(
+            (lanes % 2)[None, None, :] == 0,
+            packed_delta & 15,
+            packed_delta >> 4,
+        )
+        min_exp = tl.load(
+            min_exp_ptr + tile_ids,
+            mask=row_valid[None, :],
+            other=0,
+        ).to(tl.int32)
+        exponent = min_exp[:, :, None] + exponent_delta
+        bits = ((base & 128) << 8) | (exponent << 7) | (base & 127)
+        decoded = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+        fallback_index = tl.load(
+            fallback_index_ptr + tile_ids,
+            mask=row_valid[None, :],
+            other=FALLBACK_SENTINEL,
+        ).to(tl.int32)
+        use_fallback = fallback_index != FALLBACK_SENTINEL
+        safe_index = tl.where(use_fallback, fallback_index, 0)
+        fallback = tl.load(
+            fallback_values_ptr
+            + safe_index[:, :, None] * TILE_K_C
+            + lanes[None, None, :],
+            mask=row_valid[None, :, None] & use_fallback[:, :, None],
+            other=0,
+        )
+        values = tl.where(use_fallback[:, :, None], fallback, decoded)
+        activation = tl.load(t_ptr + k_tile * TILE_K_C + lanes).to(tl.float32)
+        accumulator += tl.sum(
+            values.to(tl.float32) * activation[None, None, :], axis=2
+        )
+
+    gate = tl.sigmoid(accumulator)
+    hyper_input = tl.load(x_ptr + rows, mask=row_valid[None, :], other=0).to(
+        tl.float32
+    )
+    mixed = tl.sum(gate * hyper_input, axis=0) * INV_HC
+    tl.store(out_ptr + j, mixed.to(tl.bfloat16), mask=row_valid)
+
+
+def fused_packed_hc_mix_sm89_b1(x, w_down, w_up):
+    intermediate = w_down.linear(x, configuration="1x4", block_k=8192, hc_silu=True)
+    output = x.new_empty((1, 2048))
+    _packed_hc_up_mix[(128,)](
+        w_up.base, w_up.deltas, w_up.tile_min_exponent, w_up.fallback_lookup,
+        w_up.fallback_values, intermediate, x, output, 4, 2048, 256, 128, 0.25,
+        w_up.fallback_sentinel, 16, num_warps=4,
+    )
+    return output
+
+
+@triton.jit
+def _hc_mix_b1_down(x, w_down, t, K: tl.constexpr, BLOCK_K: tl.constexpr):
+    rank = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.full((), 0.0, tl.float32)
+    for start in range(0, K, BLOCK_K):
+        k = start + offs_k
+        x_values = tl.load(x + k).to(tl.float32)
+        weight = tl.load(w_down + rank * K + k).to(tl.float32)
+        acc += tl.sum(x_values * weight, axis=0)
+    scaled = acc * 0.25
+    tl.store(t + rank, scaled * tl.sigmoid(scaled))
+
+
+@triton.jit
+def _hc_mix_b1_up(
+    x, w_up, t, out, HS: tl.constexpr, LOWRANK: tl.constexpr, BLOCK_J: tl.constexpr
+):
+    j = tl.program_id(0) * BLOCK_J + tl.arange(0, BLOCK_J)
+    h = tl.arange(0, 4)
+    r = tl.arange(0, LOWRANK)
+    t_values = tl.load(t + r).to(tl.float32)
+    x_offset = h[:, None] * HS + j[None, :]
+    w_offset = x_offset[:, :, None] * LOWRANK + r[None, None, :]
+    weight = tl.load(w_up + w_offset).to(tl.float32)
+    gate = tl.sigmoid(tl.sum(weight * t_values[None, None, :], axis=2))
+    x_values = tl.load(x + x_offset).to(tl.float32)
+    tl.store(out + j, tl.sum(gate * x_values, axis=0) * 0.25)
+
+
+def fused_hc_mix_sm89_b1(x, w_down, w_up):
+    """Mix one Qwen4 row using FP32 reductions and BF16 intermediate rounding."""
+    _, k = x.shape
+    lowrank = w_down.shape[0]
+    hidden_size = k // 4
+    t = x.new_empty((lowrank,))
+    out = x.new_empty((1, hidden_size))
+    _hc_mix_b1_down[(lowrank,)](x, w_down, t, k, 1024, num_warps=4)
+    _hc_mix_b1_up[(hidden_size // 16,)](
+        x, w_up, t, out, hidden_size, lowrank, 16, num_warps=4
+    )
+    return out
+
+
+@triton.jit
+def _hc_combine_norm_b1(
+    block, residual, normed, inject_weight, norm_weight, combined, normalized,
+    EPS: tl.constexpr,
+):
+    branch = tl.program_id(0)
+    features = tl.arange(0, 8192)
+    normed_values = tl.load(normed + features).to(tl.float32)
+    injection = tl.load(inject_weight + branch * 8192 + features).to(tl.float32)
+    gate = 2.0 * tl.sigmoid(tl.sum(normed_values * injection, axis=0) * 0.25)
+
+    hidden = tl.arange(0, 2048)
+    offsets = branch * 2048 + hidden
+    block_values = tl.load(block + hidden).to(tl.float32)
+    residual_values = tl.load(residual + offsets).to(tl.float32)
+    combined_values = tl.fma(gate, block_values, residual_values).to(tl.bfloat16)
+    tl.store(combined + offsets, combined_values)
+
+    # Match the separately stored BF16 residual seen by the native RMSNorm.
+    values = combined_values.to(tl.float32)
+    variance = tl.sum(values * values, axis=0) / 2048
+    weight = tl.load(norm_weight + offsets).to(tl.float32)
+    tl.store(normalized + offsets, values * tl.rsqrt(variance + EPS) * (1.0 + weight))
+
+
+def hc_combine_and_normalize_sm89_b1(block, residual, normed, injection, weight, eps):
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    _hc_combine_norm_b1[(4,)](
+        block, residual, normed, injection, weight, combined, normalized, eps, num_warps=8
+    )
+    return combined, normalized
 
 
 @triton.jit

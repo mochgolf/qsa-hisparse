@@ -221,8 +221,15 @@ def _build_hybrid_linear_kv_pool(
             num_request_slots=req_to_token_pool.req_to_token.shape[0],
             qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
         )
-        if os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload":
+        # The EAGLE draft runner has its own native QSA pool but shares the
+        # target's logical allocator. Only the target pool owns P2's bounded
+        # physical staging arena; the draft must retain full-address KV rows.
+        if (
+            os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+            and not self.is_draft_worker
+        ):
             from sglang_qsa_hisparse.hisparse.slots import QSAHiSparseSlots
+            from sglang_qsa_hisparse.hisparse.config import speculative_width
 
             if (max_running_requests not in (2, 4, 8)
                     or max_total_num_tokens != max_running_requests * 262144
@@ -230,7 +237,12 @@ def _build_hybrid_linear_kv_pool(
                     or self.pool_page_size != 64 or quant_method is not None
                     or self.post_capture_kv_active or self.use_mla_backend):
                 raise ValueError("QSA P2 requires bounded logical capacity and plain static MHA staging")
-            slots = QSAHiSparseSlots(262144, 64, max_running_requests)
+            slots = QSAHiSparseSlots(
+                262144,
+                64,
+                max_running_requests,
+                verify_width=speculative_width(self.server_args),
+            )
             extra_args["full_kv_pool"] = MHATokenToKVPool(
                 size=slots.raw_pool_size, page_size=64, dtype=self.kv_cache_dtype,
                 head_num=self.model_config.get_num_kv_heads(
@@ -354,43 +366,76 @@ def _price_p2_offload_staging(result, self, kvc):
             parse_qsa_profile,
         )
         from sglang_qsa_hisparse.hisparse.slots import QSAHiSparseSlots
+        from sglang_qsa_hisparse.hisparse.config import speculative_width
         from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+        # The draft pool remains a normal QSA pool over the target's shared
+        # logical allocator. Its physical rows are private, so it needs neither
+        # P2 staging backing nor a second charge against the KV pool budget.
+        if kvc.is_draft_worker:
+            return
 
         schedule = get_schedule()
         max_requests = schedule.max_running_requests
+        verify_width = speculative_width(kvc.server_args)
         profile = parse_qsa_profile(kvc.model_config.hf_text_config)
         if (
             profile is None
             or max_requests not in (2, 4, 8)
             or schedule.max_total_tokens != max_requests * 262144
             or schedule.page_size != 64
-            or not kvc.spec_algorithm.is_none()
-            or kvc.is_draft_worker
         ):
             raise ValueError("QSA P2 offload requires its bounded logical capacity")
+        # DefaultPoolConfigurator has already added the EAGLE draft's per-token
+        # reservation to self._cell_size. Recompute the target-only value with
+        # the same pinned helper so moving target raw KV into fixed P2 backing
+        # does not also erase the draft's separate native pool reservation.
+        target_cell_size = self._compute_cell_size(kvc, num_layers)
         qsa_cell_size = self._compute_qsa_cell_size(
             hf_config=kvc.model_config.hf_text_config, num_layers=num_layers
         )
-        raw_cell_size = self._cell_size - qsa_cell_size
+        raw_cell_size = target_cell_size - qsa_cell_size
         if raw_cell_size <= 0 or qsa_cell_size <= 0:
             raise ValueError(
                 "QSA P2 offload requires raw and compressed KV storage"
             )
-        slots = QSAHiSparseSlots(262144, 64, max_requests)
-        ring_slots = max_requests * profile.compress_ratio
-        ring_bytes = ring_slots * (
+        draft_num_layers = 0
+        draft_cell_size = 0
+        if verify_width:
+            draft_num_layers = int(
+                kvc.spec_aux_config.eagle_draft_num_layers or 0
+            )
+            if draft_num_layers <= 0 or num_layers <= 0:
+                raise ValueError(
+                    "QSA P2 EAGLE requires a sized native draft QSA pool"
+                )
+            # Match DefaultPoolConfigurator's EAGLE/MTP per-token charge.
+            draft_cell_size = int(target_cell_size * draft_num_layers / num_layers)
+        slots = QSAHiSparseSlots(
+            262144, 64, max_requests, verify_width=verify_width
+        )
+        # ReqToTokenPool reserves row 0 as a CUDA-graph sentinel, and QSA
+        # allocates pending key/RoPE rings for its full row count.
+        ring_slots = (max_requests + 1) * profile.compress_ratio
+        key_state_bytes = (
             profile.kv_heads
             * profile.head_dim
             * QSATokenToKVPool.index_state_dtype.itemsize
-            * num_layers
+        )
+        ring_bytes = ring_slots * (
+            key_state_bytes * (num_layers + draft_num_layers)
             + 3 * torch.int64.itemsize
         )
+        if draft_num_layers:
+            # Each EAGLE/MTP draft layer has its own one-layer native QSA pool
+            # and therefore its own layer-independent RoPE ring.
+            ring_bytes += ring_slots * draft_num_layers * 3 * torch.int64.itemsize
         self._bias = (
             raw_cell_size * (slots.raw_pool_size + 64)
             + qsa_cell_size * 64
             + ring_bytes
         )
-        self._cell_size = qsa_cell_size
+        self._cell_size = qsa_cell_size + draft_cell_size
         logger.info(
             "QSA P2 offload pool budget: fixed_bytes=%d, "
             "logical_bytes_per_token=%d",

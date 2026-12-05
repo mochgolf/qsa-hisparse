@@ -11,6 +11,7 @@ method bodies at their original indentation; they are never instantiated.
 """
 
 import gc
+import os
 
 import torch
 
@@ -29,7 +30,9 @@ from sglang.srt.layers.quantization.auto_round import (
     logger,
     scalar_types,
 )
+from sglang.srt.layers.quantization.gptq import GPTQMarlinMoEMethod
 from sglang.srt.layers.quantization.marlin_utils import marlin_moe_permute_scales
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
@@ -39,6 +42,10 @@ _GPTQ_KERNELS = "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels"
 _AUTO_ROUND = "sglang.srt.layers.quantization.auto_round"
 _MARLIN_UTILS = "sglang.srt.layers.quantization.marlin_utils"
 _FUSED_MOE = "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE"
+ADA_DERIVED_WEIGHTS = (
+    "Ada B1 packed projections are built when the model loads. "
+    "Reload the model to change weights while the packed path is enabled."
+)
 
 
 def scoped(original, copy):
@@ -150,6 +157,150 @@ class ForkGPTQMarlinMoEKernel:
         torch.cuda.empty_cache()
 
 
+class Qwen4AdaPackedLinearMethod(UnquantizedLinearMethod):
+    """Use a lossless runtime layout for single-row Ada BF16 projections."""
+
+    _HEAD = {(248320, 2048): "8x8"}
+    _DENSE = {
+        (9216, 2048): "2x4",
+        (2048, 4096): "2x4",
+    }
+
+    def __init__(self, *, is_head):
+        self.is_head = is_head
+        self.packed_weight = None
+        self.configuration = None
+
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        self.packed_weight = None
+        weight = layer.weight
+        shapes = self._HEAD if self.is_head else self._DENSE
+        self.configuration = shapes.get(tuple(weight.shape))
+        if (
+            self.configuration is not None
+            and weight.dtype == torch.bfloat16
+            and weight.is_cuda
+            and weight.is_contiguous()
+            and torch.cuda.get_device_capability(weight.device) == (8, 9)
+        ):
+            from sglang_qsa_hisparse.kernels.ada_packed_bf16 import pack_bf16_weight
+
+            self.packed_weight = pack_bf16_weight(weight)
+            layer._derived_weight_cache_error = ADA_DERIVED_WEIGHTS
+
+    def apply(self, layer, x, bias=None):
+        if (
+            self.packed_weight is not None
+            and bias is None
+            and x.shape == (1, layer.weight.shape[1])
+            and x.dtype == torch.bfloat16
+            and x.device == layer.weight.device
+            and x.is_contiguous()
+            and not torch.compiler.is_compiling()
+        ):
+            return self.packed_weight.linear(
+                x, configuration=self.configuration, block_k=None if self.is_head else 512
+            )
+        return super().apply(layer, x, bias)
+
+
+def _use_ada_packed_linear(layer, head_type):
+    mode = os.environ.get("SGLANG_QSA_SM89_B1_PACKED_BF16")
+    is_head = isinstance(layer, head_type)
+    if mode != "all" and not (mode == "head" and is_head):
+        return False
+
+    from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, process_model_config
+
+    execution = get_exec()
+    if is_head and (
+        execution.features.enable_fp32_lm_head
+        or getattr(process_model_config().hf_text_config, "enable_lm_head_fp32", False)
+    ):
+        return False
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (8, 9)
+        and get_parallel().tp_size == 1
+        and not get_lora().enable_lora
+        and not execution.deterministic.enable_deterministic_inference
+    )
+
+
+class Qwen4AdaW4MoEMethod(GPTQMarlinMoEMethod):
+    """Retain a rowwise view of the checkpoint's packed experts for Ada B1."""
+
+    def __init__(self, quant_config):
+        super().__init__(quant_config)
+        self.b1_weights = None
+
+    def process_weights_after_loading(self, layer):
+        self.b1_weights = None
+        raw = (layer.w13_qweight, layer.w2_qweight, layer.w13_scales, layer.w2_scales)
+        if (
+            layer.moe_tp_size == layer.moe_ep_size == 1
+            and self.quant_config.weight_bits == 4
+            and self.quant_config.group_size == 128
+            and self.quant_config.is_sym
+            and not self.quant_config.desc_act
+            and tuple(x.shape for x in raw)
+            == ((256, 256, 1024), (256, 64, 2048), (256, 16, 1024), (256, 4, 2048))
+            and raw[0].is_cuda
+            and raw[0].dtype == raw[1].dtype == torch.int32
+            and raw[2].dtype == raw[3].dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(raw[0].device) == (8, 9)
+        ):
+            self.b1_weights = tuple(x.detach().transpose(1, 2).contiguous() for x in raw)
+            layer._derived_weight_cache_error = ADA_DERIVED_WEIGHTS
+        super().process_weights_after_loading(layer)
+
+    def apply(self, layer, dispatch_output):
+        from sglang.srt.layers import zero_copy_context
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardCombineInput,
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+        from sglang.srt.runtime_context import get_exec, get_lora
+        from sglang_qsa_hisparse.kernels.ada_w4_moe import fused_w4_moe_b1
+
+        if self.b1_weights is not None and isinstance(dispatch_output, StandardDispatchOutput):
+            x, topk = dispatch_output.hidden_states, dispatch_output.topk_output
+            ids = getattr(topk, "topk_ids", None)
+            weights = getattr(topk, "topk_weights", None)
+            config = layer.scheme.kernel.moe_runner_config
+            if (
+                x.shape == (1, 2048)
+                and x.dtype == torch.bfloat16
+                and x.device == self.b1_weights[0].device
+                and x.is_contiguous()
+                and ids is not None
+                and ids.shape == (1, 8)
+                and ids.dtype in (torch.int32, torch.int64)
+                and ids.device == x.device
+                and ids.is_contiguous()
+                and weights is not None
+                and weights.shape == (1, 8)
+                and weights.device == x.device
+                and weights.is_contiguous()
+                and config.activation == "silu"
+                and config.is_gated
+                and config.swiglu_limit is None
+                and config.gemm1_alpha is None
+                and config.routed_scaling_factor in (None, 1.0)
+                and get_moe_a2a_backend().is_none()
+                and not get_exec().deterministic.enable_deterministic_inference
+                and not get_lora().enable_lora
+                and not torch.compiler.is_compiling()
+            ):
+                output = fused_w4_moe_b1(
+                    x, self.b1_weights, ids, weights, zero_copy_context.get_moe_output(x)
+                )
+                return StandardCombineInput(hidden_states=output)
+        return super().apply(layer, dispatch_output)
+
+
 
 class ForkAutoRoundConfig:
     def apply_gptq_quant_layer(
@@ -179,6 +330,10 @@ class ForkAutoRoundConfig:
         weight_bits, group_size, sym = self.get_layer_config(layer, prefix)
         if not self.check_quantized(weight_bits):
             if is_linear:
+                if _use_ada_packed_linear(layer, ParallelLMHead):
+                    return Qwen4AdaPackedLinearMethod(
+                        is_head=isinstance(layer, ParallelLMHead)
+                    )
                 return UnquantizedLinearMethod()
             else:
                 return None
@@ -275,6 +430,8 @@ class ForkAutoRoundConfig:
 
         if isinstance(layer, FusedMoE):
             if use_marlin:
+                if os.environ.get("SGLANG_QSA_SM89_B1_W4_MOE") == "1":
+                    return Qwen4AdaW4MoEMethod(quant_args_marlin)
                 return GPTQMarlinMoEMethod(quant_args_marlin)
             from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
 
@@ -345,7 +502,8 @@ patch(
         "K=320 down projection), use Marlin g64 and set "
         "layer._marlin_g64_expand_scales for Z04. Mutates mid-function locals "
         "(use_marlin, group_size), so replace. model_compat: upstream would take "
-        "the non-Marlin MoE path. Scope (rule 9): generic AutoRound dispatch; the "
+        "the non-Marlin MoE path. An opt-in selects rowwise Ada B1 for the "
+        "supported Qwen4 expert geometry. Scope (rule 9): generic AutoRound dispatch; the "
         "copy runs only when target_model_active(), otherwise the pinned method. "
         "Copy ForkAutoRoundConfig.apply_gptq_quant_layer is verbatim; mechanical "
         "edits: none (logger, _is_npu, _is_cpu and scalar_types are the pinned "

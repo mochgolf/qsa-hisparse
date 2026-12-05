@@ -25,12 +25,14 @@ The plugin is pinned to one SGLang revision and verifies it at startup:
   running requests; GPU-tested at this main snapshot on 2× RTX 4090 48 GB
   (SM89). See [`docs/phase7-results.md`](docs/phase7-results.md) for the
   exact qualified deterministic and native profiles.
+- Qwen4-35B-A3B W4A16 with HiSparse P2 and synchronous EAGLE/MTP. The
+  Qwen4 profile was tested with a 131,072-token request on 2× RTX 4090
+  48 GB using FP8 E4M3 KV and page size 64.
 
 Activation compares the source bytes of every patched SGLang module with
 pinned fingerprints and stops the process on any mismatch, so a different
 SGLang revision fails at startup instead of misbehaving. The previous
-qualified revision is plugin `983603dc7c`, for SGLang v0.5.22 (`baa9befa38`);
-production retains that release's code.
+qualified revision is plugin `983603dc7c`, for SGLang v0.5.22 (`baa9befa38`).
 The earlier `35f3c96ff4` release is the tag `pin-35f3c96ff4-final`.
 
 ## Install
@@ -85,6 +87,21 @@ This is the maintainer's v0.5.22 production configuration (optionally under
   This needs `--mm-preprocess-cache-size-mb > 0` (a CPU-only cache, no GPU
   memory). Video, audio and caller-supplied features bypass reuse.
 - Unsupported configurations fail at startup.
+
+### Qwen4-35B-A3B with MTP
+
+Use a W4A16 checkpoint exported for SGLang with its MTP weights, and pass
+that export as both `--model-path` and `--speculative-draft-model-path`.
+The dual-GPU profile uses `--tp-size 2`, `--max-running-requests 2`,
+`--max-total-tokens 524288`, `--cuda-graph-max-bs-decode 2` and
+`--cuda-graph-bs-decode 1 2`. Keep the checkpoint's PLE config and
+`--ple-offload-embedding`. Set `SGLANG_QSA_HISPARSE_PREFIX_CACHE_MB=0`
+for this profile.
+
+Add `--speculative-algorithm EAGLE --speculative-num-steps 1
+--speculative-eagle-topk 1 --speculative-num-draft-tokens 2
+--speculative-draft-model-quantization unquant`. Keep the full decode
+graph, disabled prefill graph, and `--disable-overlap-schedule`.
 
 ## Validation
 
