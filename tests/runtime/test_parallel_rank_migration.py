@@ -20,8 +20,8 @@ from sglang_qsa_hisparse.hisparse.slots import QSAHiSparseSlots
 
 CAPACITY = 262144
 MAX_REQUESTS = 2
-LAYER_IDS = [3, 7]
 LAYER_COUNT = 12
+LAYER_IDS = list(range(3, 4 * LAYER_COUNT, 4))
 
 
 def _real_class_instance(cls, **attributes):

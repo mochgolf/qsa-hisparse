@@ -116,6 +116,10 @@ PIN_EDITS: dict[str, tuple[tuple[bytes, bytes], ...]] = {
     ),
     "test_parallel_rank_migration.py": (
         (
+            b'LAYER_IDS = [3, 7]\nLAYER_COUNT = 12\n',
+            b'LAYER_COUNT = 12\nLAYER_IDS = list(range(3, 4 * LAYER_COUNT, 4))\n',
+        ),
+        (
             b'    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: None)\n',
             b'    geometry = qsa_config.QSAHiSparseGeometry("legacy_tp2", 2, LAYER_COUNT, 1, 256)\n'
             b'    monkeypatch.setattr(qsa_runtime, "validate_configuration", lambda *a, **k: geometry)\n',
