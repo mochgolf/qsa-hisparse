@@ -17,6 +17,24 @@
     "qualname": "OpenAIServingChat._canonicalize_tool_message_order",
     "sha256": "ed6e57056955e21c93648da8a4e0b6b4604b5a94e4f59f3921ee557c5d56ab61"
   },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._convert_to_internal_request": {
+    "def_line": 1298,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 1298,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._convert_to_internal_request",
+    "sha256": "805d7e5f24e8e068ab1bb9dbe89219bd1b016cb86f5e95db97f14ff39b7efe6e"
+  },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._engine_prompt": {
+    "def_line": 1243,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 1243,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._engine_prompt",
+    "sha256": "db6ff837daad2b1cca1965a26b89251d126d4cc212217c3b5cfc88727a776a21"
+  },
   "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._patch_reasoning_skip_special_tokens": {
     "def_line": 3382,
     "file": "sglang/srt/entrypoints/openai/serving_chat.py",
@@ -26,6 +44,15 @@
     "qualname": "OpenAIServingChat._patch_reasoning_skip_special_tokens",
     "sha256": "0f397c1e56bb238b4d8ad0348921a8c32dc8befea45a115270879e2285c752ac"
   },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._probe_prompt_text_round_trip": {
+    "def_line": 491,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 491,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._probe_prompt_text_round_trip",
+    "sha256": "b7e18815235686f3c42c5f6fbce1f468047c233fbf9c50f9669552f3ed1903c6"
+  },
   "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._process_messages": {
     "def_line": 1815,
     "file": "sglang/srt/entrypoints/openai/serving_chat.py",
@@ -34,6 +61,15 @@
     "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
     "qualname": "OpenAIServingChat._process_messages",
     "sha256": "480f4974da5f7ce679578a2922452adc92304244690409459fd676a3d7b74e61"
+  },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._render_and_encode_chat_template": {
+    "def_line": 2282,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 2282,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._render_and_encode_chat_template",
+    "sha256": "d28f27c7f9a6b2ae2cc58468a86b81d53178486797d46d748d4e5a14eaae34ed"
   },
   "sglang.srt.layers.dp_attention.is_dp_attention_enabled": {
     "def_line": 498,
@@ -214,6 +250,78 @@
     "module_sha256": "6a9d5cb9cd13956dc0a2d39635542dee726c6060fe16db4c2b774955fca64756",
     "qualname": "make_ple_file_rss_trimmer",
     "sha256": "9102c0b5aa1d8d197d0664ee309c4c86427be18b6063645e7a79aed50ffca556"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor._all_mm_data_is_preprocessed": {
+    "def_line": 1088,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1087,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor._all_mm_data_is_preprocessed",
+    "sha256": "b6c2db6303a8d321491cf7528d84fdec6ca66b47adec3eb26882968be1dcbd72"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor._call_processor": {
+    "def_line": 956,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 956,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor._call_processor",
+    "sha256": "92cc09df7f21bb6673518450f97bc4e631cb782b83116e30f876a39cedc97cfb"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor._process_and_collect_mm_items": {
+    "def_line": 1720,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1720,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor._process_and_collect_mm_items",
+    "sha256": "bb8917911914909c51f9afe682b7d5772f2b7a108072812950fb33af8e921f0f"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.fast_load_mm_data": {
+    "def_line": 1360,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1360,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor.fast_load_mm_data",
+    "sha256": "87f8e38fb6c9b17215ca0a42b5554d393f0f5ec0b93ea5572d4bbf5238892d83"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.load_mm_data": {
+    "def_line": 1280,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1280,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor.load_mm_data",
+    "sha256": "55e805b98bc9f6dcb9c0988bd040aadceb61ffd63f3d0532cd22f3e0877aad03"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_and_combine_mm_data": {
+    "def_line": 1853,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1853,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor.process_and_combine_mm_data",
+    "sha256": "6f95564eee118fa6e980d824f36ef6573babf99e4dba6496a5941b8d48f37da4"
+  },
+  "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.validate_mm_data": {
+    "def_line": 1239,
+    "file": "sglang/srt/multimodal/processors/base_processor.py",
+    "first_line": 1238,
+    "kind": "function",
+    "module_sha256": "e34204dd2057d6a5cf61f531c41eb29eef5dfc42d11678e25a7674658b3e7bc8",
+    "qualname": "BaseMultimodalProcessor.validate_mm_data",
+    "sha256": "391c2b12faf70582a2baa45e98c3757a6ab3c14e97f4ad1bbeb4c7a29b864063"
+  },
+  "sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor.__init__": {
+    "def_line": 351,
+    "file": "sglang/srt/multimodal/processors/qwen_vl.py",
+    "first_line": 351,
+    "kind": "function",
+    "module_sha256": "ad0ebecee1e60d0a5ba9ae5a82d468ee37215c9428bb68b5ffaeaa4085d9296b",
+    "qualname": "QwenVLImageProcessor.__init__",
+    "sha256": "9e452a6fe29aefba88c72db1b5d75faa0a7cd7daa47dfc76ba49770c96aa6b39"
   },
   "sglang.srt.parser.template_manager.TemplateManager._resolve_hf_chat_template": {
     "def_line": 397,

@@ -175,6 +175,56 @@
       ],
       "attach": []
     },
+    "E11": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._engine_prompt",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "E12": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.load_mm_data",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "E13": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_and_combine_mm_data",
+          "hook_type": "before"
+        }
+      ],
+      "attach": []
+    },
+    "E14": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor.__init__",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "E15": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._probe_prompt_text_round_trip",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
     "F01": {
       "feature": "hisparse",
       "patches": [

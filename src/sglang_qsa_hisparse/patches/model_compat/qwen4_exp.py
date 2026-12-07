@@ -77,6 +77,9 @@ _PINNED_HOST = f"{_QWEN4_EXP}.Qwen4ExpPinnedHostEmbedding"
 _MODEL = f"{_QWEN4_EXP}.Qwen4ExpForConditionalGeneration"
 _PLE_TABLE = "sglang.srt.models.qwen4_exp_ple_table"
 _SERVING_CHAT = "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat"
+_TEMPLATE_MANAGER = "sglang.srt.parser.template_manager.TemplateManager"
+_BASE_MM = "sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor"
+_QWEN_VL = "sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor"
 
 
 @patch(
@@ -97,9 +100,6 @@ def _keep_qwen4_reasoning_markers(result, self, request):
     text_config = getattr(config, "text_config", config)
     if getattr(text_config, "source_model_type", None) == "qwen4_moe":
         request.skip_special_tokens = False
-
-
-_TEMPLATE_MANAGER = "sglang.srt.parser.template_manager.TemplateManager"
 
 
 @patch(
@@ -139,6 +139,134 @@ def _use_qwen4_multimodal_content(
         # The native encoder orders results by call ID before rendering. Match
         # that order when collecting media for the rendered placeholders.
         self._jinja_template_may_reorder_tool_results = True
+
+
+def _qwen4_processor_accepts_ids(processor):
+    return type(processor).__name__ == "Qwen4VLProcessor"
+
+
+def _uses_native_qwen4_chat(serving):
+    template = serving.template_manager
+    tokenizer = serving.tokenizer_manager.tokenizer
+    return (
+        type(tokenizer).__name__ == "Qwen4Tokenizer"
+        and template.chat_template_name is None
+        and template.python_chat_template is None
+        and tokenizer.chat_template is None
+    )
+
+
+@patch(
+    f"{_SERVING_CHAT}._probe_prompt_text_round_trip",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E15",
+    depends=(f"{_SERVING_CHAT}._render_and_encode_chat_template",),
+    reason="A plain-text probe cannot detect the loss of native chat segment boundaries.",
+)
+def _require_qwen4_segment_tokenization(result, self):
+    if _uses_native_qwen4_chat(self):
+        return True
+
+
+@patch(
+    f"{_SERVING_CHAT}._engine_prompt",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E11",
+    depends=(f"{_SERVING_CHAT}._convert_to_internal_request",),
+    reason="The native Qwen4 tokenizer separates control tokens from message text.",
+)
+def _send_qwen4_multimodal_token_ids(result, self, processed_messages, is_multimodal):
+    if (
+        is_multimodal
+        and (processed_messages.image_data or processed_messages.video_data)
+        and isinstance(processed_messages.prompt_ids, list)
+        and processed_messages.prompt_ids
+        and _uses_native_qwen4_chat(self)
+        and _qwen4_processor_accepts_ids(self.tokenizer_manager.processor)
+    ):
+        return "input_ids", processed_messages.prompt_ids
+    return result
+
+
+@patch(
+    f"{_BASE_MM}.load_mm_data",
+    "around",
+    feature=MODEL_COMPAT,
+    row="E12",
+    depends=(
+        f"{_BASE_MM}.validate_mm_data",
+        f"{_BASE_MM}.fast_load_mm_data",
+        f"{_BASE_MM}._all_mm_data_is_preprocessed",
+    ),
+    reason="Qwen4 can align features to visual pads directly in token space.",
+)
+async def _load_qwen4_media_by_token_ids(
+    original,
+    self,
+    prompt,
+    multimodal_tokens,
+    image_data=None,
+    video_data=None,
+    audio_data=None,
+    return_text=True,
+    discard_alpha_channel=True,
+    audio_sample_rate=None,
+):
+    media = {
+        "image_data": image_data,
+        "video_data": video_data,
+        "audio_data": audio_data,
+        "return_text": return_text,
+        "discard_alpha_channel": discard_alpha_channel,
+        "audio_sample_rate": audio_sample_rate,
+    }
+    if (
+        isinstance(prompt, list)
+        and prompt
+        and _qwen4_processor_accepts_ids(self._processor)
+        and not audio_data
+        and (image_data or video_data)
+        and not self._all_mm_data_is_preprocessed(image_data, video_data, audio_data)
+    ):
+        self.validate_mm_data(image_data, video_data, audio_data)
+        return await self.fast_load_mm_data(
+            "", multimodal_tokens, input_ids=prompt, **media
+        )
+    return await original(self, prompt, multimodal_tokens, **media)
+
+
+@patch(
+    f"{_BASE_MM}.process_and_combine_mm_data",
+    "before",
+    feature=MODEL_COMPAT,
+    row="E13",
+    depends=(f"{_BASE_MM}._process_and_collect_mm_items", f"{_BASE_MM}._call_processor"),
+    reason="Qwen4VLProcessor accepts and expands input_ids from its native tokenizer.",
+)
+def _forward_qwen4_ids_to_processor(self, base_output, mm_tokens, *args, **kwargs):
+    if (
+        _qwen4_processor_accepts_ids(self._processor)
+        and base_output.input_ids is not None
+    ):
+        return (self, base_output, mm_tokens, *args), {
+            **kwargs,
+            "input_ids": base_output.input_ids,
+        }
+
+
+@patch(
+    f"{_QWEN_VL}.__init__",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E14",
+    depends=(f"{_BASE_MM}.process_and_combine_mm_data",),
+    reason="Qwen4VLProcessor already expands the caller's exact token ids.",
+)
+def _keep_qwen4_processor_ids(result, self, *args, **kwargs):
+    if _qwen4_processor_accepts_ids(self._processor):
+        self.preserve_processor_input_ids = True
 
 
 # E01, verbatim; H08 uses it as the default for stable.
