@@ -99,6 +99,44 @@ def _keep_qwen4_reasoning_markers(result, self, request):
         request.skip_special_tokens = False
 
 
+_TEMPLATE_MANAGER = "sglang.srt.parser.template_manager.TemplateManager"
+
+
+@patch(
+    f"{_TEMPLATE_MANAGER}.load_chat_template",
+    "after",
+    feature=MODEL_COMPAT,
+    row="E10",
+    depends=(
+        f"{_TEMPLATE_MANAGER}._resolve_hf_chat_template",
+        f"{_SERVING_CHAT}._apply_jinja_template",
+    ),
+    reason=(
+        "The Qwen4 tokenizer implements chat rendering in Python and has no Jinja "
+        "template. The string fallback drops media before the tokenizer can render it."
+    ),
+)
+def _use_qwen4_multimodal_content(
+    result, self, tokenizer_manager, chat_template_arg, model_path
+):
+    model_config = tokenizer_manager.model_config
+    tokenizer = tokenizer_manager.tokenizer
+    if (
+        chat_template_arg
+        or self.chat_template_name is not None
+        or self.python_chat_template is not None
+        or self.jinja_template_content_format != "string"
+        or tokenizer is None
+        or tokenizer.chat_template
+        or not model_config.is_multimodal
+    ):
+        return
+    config = model_config.hf_config
+    text_config = getattr(config, "text_config", config)
+    if getattr(text_config, "source_model_type", None) == "qwen4_moe":
+        self._jinja_template_content_format = "openai"
+
+
 # E01, verbatim; H08 uses it as the default for stable.
 def _stable_hc() -> bool:
     try:

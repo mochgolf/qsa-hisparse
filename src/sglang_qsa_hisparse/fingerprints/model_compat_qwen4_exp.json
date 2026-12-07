@@ -1,4 +1,13 @@
 {
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._apply_jinja_template": {
+    "def_line": 2034,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 2034,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._apply_jinja_template",
+    "sha256": "999cfeedf2fef4e654e1246185224af2a99a2584f8d2ab2e53ca1507f0357f2f"
+  },
   "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._patch_reasoning_skip_special_tokens": {
     "def_line": 3382,
     "file": "sglang/srt/entrypoints/openai/serving_chat.py",
@@ -196,6 +205,24 @@
     "module_sha256": "6a9d5cb9cd13956dc0a2d39635542dee726c6060fe16db4c2b774955fca64756",
     "qualname": "make_ple_file_rss_trimmer",
     "sha256": "9102c0b5aa1d8d197d0664ee309c4c86427be18b6063645e7a79aed50ffca556"
+  },
+  "sglang.srt.parser.template_manager.TemplateManager._resolve_hf_chat_template": {
+    "def_line": 397,
+    "file": "sglang/srt/parser/template_manager.py",
+    "first_line": 397,
+    "kind": "function",
+    "module_sha256": "670c0c000f99e425711330a969d9c618e5e2c41d544eab9654b332f4a0f05e04",
+    "qualname": "TemplateManager._resolve_hf_chat_template",
+    "sha256": "effcc2b6e6d0248fc463d4ece4ea6ee989a9dfb80a56bc3dcbfb1fb240a79c35"
+  },
+  "sglang.srt.parser.template_manager.TemplateManager.load_chat_template": {
+    "def_line": 165,
+    "file": "sglang/srt/parser/template_manager.py",
+    "first_line": 165,
+    "kind": "function",
+    "module_sha256": "670c0c000f99e425711330a969d9c618e5e2c41d544eab9654b332f4a0f05e04",
+    "qualname": "TemplateManager.load_chat_template",
+    "sha256": "c19c3a720207b50e6ad6695bb8cdfce22be74bdade46dbb85052002df57dded9"
   },
   "sglang.srt.runtime_context.get_parallel": {
     "def_line": 1286,
