@@ -477,6 +477,7 @@ class QSAHiSparseRuntime:
                 self.device,
                 heads=self.geometry.head_num,
                 head_dim=self.geometry.head_dim,
+                verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
             )
             self.verify_commit = PackedVerifyCommit(
@@ -485,6 +486,7 @@ class QSAHiSparseRuntime:
                 self.verify_ring_start,
                 self.verify_proposal_start,
                 self.device,
+                verify_width=self.verify_width,
             )
             self.workspace.append(self.graph_verify_locs)
             return
@@ -1664,17 +1666,17 @@ class QSAHiSparseRuntime:
         if graph and not self.verify_graph_replayed:
             raise RuntimeError("QSA P2 cannot commit before target graph replay")
         width = self.verify_width
+        if accept_indices.shape != (len(self.batch_requests), width):
+            raise RuntimeError("QSA P2 verify result does not match the scheduled chain shape")
         rows = accept_indices.tolist()
-        if len(rows) != len(self.batch_requests):
-            raise RuntimeError("QSA P2 verify result has a different row count")
 
         keep = []
         for i, (row, req, state) in enumerate(zip(rows, batch.reqs, self.batch_requests)):
             if self._request(req.kv.req_pool_idx, req.rid) is not state:
                 raise RuntimeError("QSA P2 acceptance belongs to a different lease")
             count = sum(index >= 0 for index in row)
-            # Top-1 EAGLE keeps a prefix of the chain. Its first input is
-            # already the target's token; only the second can be rejected.
+            # Top-1 EAGLE keeps a prefix. Its first input is already the
+            # target's token, and the remaining inputs are draft proposals.
             if (
                 not 1 <= count <= width
                 or row[:count] != list(range(i * width, i * width + count))

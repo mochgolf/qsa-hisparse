@@ -103,6 +103,13 @@ Add `--speculative-algorithm EAGLE --speculative-num-steps 1
 --speculative-draft-model-quantization unquant`. Keep the full decode
 graph, disabled prefill graph, and `--disable-overlap-schedule`.
 
+For two top-1 draft steps, use `--speculative-num-steps 2` with
+`--speculative-num-draft-tokens 3`. The target verifies all three rows in
+one graph replay and commits the accepted prefix to the offloaded KV cache.
+This recipe is experimental. In deterministic dual-GPU tests at 128K,
+the 26-token recall answer matched and the longer archive answer diverged
+from the one-step recipe at token 286.
+
 ## Validation
 
 The main-snapshot source port, selected PRs and current checks are recorded

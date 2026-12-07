@@ -78,9 +78,9 @@ def speculative_width(args):
         args.speculative_num_steps,
         args.speculative_num_draft_tokens,
     )
-    if recipe != ("EAGLE", 1, 1, 2):
-        raise ValueError("QSA P2 speculative decode requires EAGLE with one top-1 draft step")
-    return 2
+    if recipe not in (("EAGLE", 1, 1, 2), ("EAGLE", 1, 2, 3)):
+        raise ValueError("QSA P2 speculative decode requires EAGLE with 1 or 2 top-1 draft steps")
+    return args.speculative_num_draft_tokens
 
 
 def validate_configuration(

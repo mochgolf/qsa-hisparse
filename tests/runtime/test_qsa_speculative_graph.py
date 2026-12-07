@@ -16,28 +16,37 @@ pytestmark = [
 ]
 
 
-def test_verify_graph_reads_both_leases_and_reuses_completed_blocks():
+@pytest.mark.parametrize("width", [2, 3])
+def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
     device = torch.device("cuda", torch.cuda.current_device())
     head_dim, record_bytes = 256, 2048
-    host = torch.empty((2, 1, 1024, record_bytes), dtype=torch.uint8, pin_memory=True)
+    host = torch.empty((2, 1, 2048, record_bytes), dtype=torch.uint8, pin_memory=True)
     host.random_(256)
     keys = torch.randint(256, (32, 1, head_dim), dtype=torch.uint8, device=device)
     values = torch.randint(256, keys.shape, dtype=torch.uint8, device=device)
     ring_start, proposal_start = 2, 12
     slots = torch.tensor([1, 0], dtype=torch.int32, device=device)
-    lengths = torch.tensor([7, 3075], dtype=torch.int32, device=device)
+    long_prefix = 3075 if width == 2 else 6147
+    lengths = torch.tensor([7, long_prefix], dtype=torch.int32, device=device)
     real = torch.zeros(1, dtype=torch.int32, device=device)
-    raw = torch.full((4, 2051), -1, dtype=torch.int32, device=device)
+    raw = torch.full((2 * width, 2051), -1, dtype=torch.int32, device=device)
     raw[0, :8] = torch.arange(8, dtype=torch.int32, device=device)
     raw[1, :8] = torch.tensor([0, 1, 2, 3, 8, -1, -1, -1], dtype=torch.int32, device=device)
     # The second lease's union outgrows one pass of the bounded UVA copy grid.
-    raw[2, :2048] = torch.arange(2048, dtype=torch.int32, device=device)
-    raw[3, :2048] = torch.arange(1024, 3072, dtype=torch.int32, device=device)
-    raw[2, -3:] = torch.tensor([3072, 3074, 3075], dtype=torch.int32, device=device)
-    raw[3, -1] = 3076
-    compact = torch.zeros((2, 4 * 2052, 1, head_dim), device=device, dtype=torch.uint8)
-    table = torch.zeros((4, 4096), device=device, dtype=torch.int32)
-    cache = PackedVerifyCache(host, "cuda", heads=1, head_dim=head_dim, refetch_stats=True)
+    raw[width, :2048] = torch.arange(2048, dtype=torch.int32, device=device)
+    second_start = 1024 if width == 2 else 2048
+    raw[width + 1, :2048] = torch.arange(second_start, second_start + 2048, device=device)
+    raw[width, -3:] = torch.tensor([long_prefix - 3, long_prefix - 1, long_prefix], device=device)
+    raw[width + 1, -1] = long_prefix + 1
+    if width == 3:
+        raw[2, -3:] = torch.arange(7, 10, device=device)
+        raw[width + 2, :2048] = torch.arange(4096, 6144, device=device)
+        raw[width + 2, -3:] = torch.arange(long_prefix, long_prefix + 3, device=device)
+    compact = torch.zeros((2, 2 * width * 2052, 1, head_dim), device=device, dtype=torch.uint8)
+    table = torch.zeros((2 * width, 8192), device=device, dtype=torch.int32)
+    cache = PackedVerifyCache(
+        host, "cuda", heads=1, head_dim=head_dim, verify_width=width, refetch_stats=True
+    )
 
     def gather():
         cache.gather(0, raw, slots, lengths, real, keys, values, ring_start,
@@ -49,13 +58,13 @@ def test_verify_graph_reads_both_leases_and_reuses_completed_blocks():
         gather()
     real.fill_(2)
     graph.replay()
-    assert cache.miss_bytes.tolist() == [[768 * record_bytes, record_bytes]]
+    assert cache.miss_bytes.tolist() == [[long_prefix // 4 * record_bytes, record_bytes]]
 
-    for i, (slot, length) in enumerate(zip([1, 0], [7, 3075])):
+    for i, (slot, length) in enumerate(zip([1, 0], [7, long_prefix])):
         ring = slice(ring_start + 5 * slot, ring_start + 5 * slot + 5)
-        proposal = slice(proposal_start + 2 * slot, proposal_start + 2 * slot + 2)
-        for j in range(2):
-            row = 2 * i + j
+        proposal = slice(proposal_start + width * slot, proposal_start + width * (slot + 1))
+        for j in range(width):
+            row = width * i + j
             pos, expected_k, expected_v, _ = gather_verify_kv(
                 raw[row], length + j + 1, length, host[slot, 0], keys[ring],
                 values[ring], keys[proposal], values[proposal],
@@ -72,7 +81,11 @@ def test_verify_graph_reads_both_leases_and_reuses_completed_blocks():
     assert not cache.errors.any().item()
 
 
-def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap():
+@pytest.mark.parametrize(
+    "width,lengths,counts",
+    [(2, [7, 6], [2, 1]), (3, [7, 6], [3, 1]), (3, [7, 5], [2, 3])],
+)
+def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap(width, lengths, counts):
     device = torch.device("cuda", torch.cuda.current_device())
     head_dim, record_bytes = 256, 2048
     host = torch.zeros((2, 2, 8, record_bytes), dtype=torch.uint8, pin_memory=True)
@@ -82,20 +95,34 @@ def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap():
     values = [torch.randint(256, k.shape, device=device, dtype=torch.uint8) for k in keys]
     initial = [(k.cpu(), v.cpu()) for k, v in zip(keys, values)]
     full = SimpleNamespace(k_buffer=keys, v_buffer=values)
-    commit = PackedVerifyCommit(full, host, ring_start, proposal_start, device)
+    commit = PackedVerifyCommit(full, host, ring_start, proposal_start, device, verify_width=width)
+    accepted = [
+        list(range(row * width, row * width + count)) + [-1] * (width - count)
+        for row, count in enumerate(counts)
+    ]
     event = commit.commit(
         torch.tensor([1, 0], dtype=torch.int32, device=device),
-        torch.tensor([7, 6], dtype=torch.int32, device=device),
-        torch.tensor([[0, 1], [2, -1]], dtype=torch.int32, device=device),
+        torch.tensor(lengths, dtype=torch.int32, device=device),
+        torch.tensor(accepted, dtype=torch.int32, device=device),
     )
     event.synchronize()
 
     for layer, (key, value) in enumerate(initial):
-        expected_k = torch.cat((key[8:11].flatten(), key[14].flatten()))
-        expected_v = torch.cat((value[8:11].flatten(), value[14].flatten()))
-        torch.testing.assert_close(host[1, layer, 1], torch.cat((expected_k, expected_v)))
-        assert not host[0, layer].any()
-        for got, before in ((keys[layer].cpu(), key), (values[layer].cpu(), value)):
-            expected = before.clone()
-            expected[8], expected[11], expected[5] = before[15], before[14], before[12]
-            torch.testing.assert_close(got, expected)
+        expected_k, expected_v = key.clone(), value.clone()
+        expected_host = torch.zeros_like(host[:, layer])
+        for slot, length, count in zip([1, 0], lengths, counts):
+            start = ring_start + slot * 5 + 1
+            for j in range(count):
+                proposal = proposal_start + slot * width + j
+                position = length + j
+                destination = start + position % 4
+                expected_k[destination] = key[proposal]
+                expected_v[destination] = value[proposal]
+                if position % 4 == 3:
+                    expected_host[slot, position // 4] = torch.cat((
+                        expected_k[start:start + 4].flatten(),
+                        expected_v[start:start + 4].flatten(),
+                    ))
+        torch.testing.assert_close(keys[layer].cpu(), expected_k)
+        torch.testing.assert_close(values[layer].cpu(), expected_v)
+        torch.testing.assert_close(host[:, layer], expected_host)

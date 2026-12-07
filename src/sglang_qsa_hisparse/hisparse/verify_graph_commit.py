@@ -1,4 +1,4 @@
-"""Batched QSA P2 EAGLE verify-KV commit for fixed top-1 width two.
+"""Batched QSA P2 EAGLE verify-KV commit for short top-1 chains.
 
 The target verify writes proposal K/V into each lease's fixed scratch rows.
 This helper copies only the accepted prefix into the lease's four-row ring and
@@ -30,6 +30,7 @@ def _commit_verify_rows(
     HOST_BLOCKS: tl.constexpr,
     RING_START: tl.constexpr,
     PROPOSAL_START: tl.constexpr,
+    WIDTH: tl.constexpr,
     TOKEN_BYTES: tl.constexpr,
     PLANE_BYTES: tl.constexpr,
     ITEM_BYTES: tl.constexpr,
@@ -41,7 +42,9 @@ def _commit_verify_rows(
 
     slot = tl.load(SLOTS + row).to(tl.int32)
     prefix_len = tl.load(LENGTHS + row).to(tl.int32)
-    accept_count = 1 + (tl.load(ACCEPT_INDICES + row * 2 + 1) >= 0).to(tl.int32)
+    accept_count = tl.full((), 1, tl.int32)
+    for j in tl.static_range(1, WIDTH):
+        accept_count += (tl.load(ACCEPT_INDICES + row * WIDTH + j) >= 0).to(tl.int32)
     valid = (
         (slot >= 0)
         & (slot < NUM_SLOTS)
@@ -55,14 +58,10 @@ def _commit_verify_rows(
         byte = tl.arange(0, BLOCK_TOKEN)
         token_slot = slot.to(tl.int64)
 
-        # A closing group uses the old ring tail plus one or two proposal rows.
-        # Cache the old tail before any ring store: for prefix_len % 4 == 3,
-        # the second accepted row wraps onto the first old ring member. The
-        # CTA barrier makes this read-before-overwrite ordering explicit.
+        # A closing group uses the old ring tail and the initial proposals.
+        # Save the old tail before a later proposal can wrap over it.
         tail = prefix_len % 4
-        will_close = ((tail == 3) & (accept_count >= 1)) | (
-            (tail == 2) & (accept_count >= 2)
-        )
+        will_close = tail + accept_count >= 4
         pack_byte = tl.arange(0, BLOCK_PLANE)
         member = pack_byte // TOKEN_BYTES
         token_byte = pack_byte % TOKEN_BYTES
@@ -80,12 +79,11 @@ def _commit_verify_rows(
         if will_close:
             tl.debug_barrier()
 
-        # At most two tokens are accepted. The fixed loop keeps one program per
-        # request/layer and avoids a host launch per token or KV plane.
-        for j in tl.static_range(0, 2):
+        # WIDTH is below four, so this prefix can close at most one C4 group.
+        for j in tl.static_range(WIDTH):
             if accept_count > j:
                 token_pos = prefix_len + j
-                proposal_row = PROPOSAL_START + token_slot * 2 + j
+                proposal_row = PROPOSAL_START + token_slot * WIDTH + j
                 ring_row = (
                     RING_START
                     + token_slot * 5
@@ -119,7 +117,7 @@ def _commit_verify_rows(
                     from_proposal = member >= tail
                     pack_proposal_row = (
                         PROPOSAL_START
-                        + token_slot * 2
+                        + token_slot * WIDTH
                         + tl.maximum(member - tail, 0)
                     )
                     proposal_k = tl.load(
@@ -161,14 +159,19 @@ class PackedVerifyCommit:
     the first verify scratch row for lease slot zero. The caller supplies
     physical lease slots and the pre-verify sequence lengths as device tensors.
 
-    This helper is intentionally limited to QSA's byte KV layout (one byte per
-    KV element), fixed width two, positive head counts, and head dimension 256.
+    This helper supports QSA's byte KV layout, widths two and three, positive
+    head counts, and head dimension 256.
     """
 
-    VERIFY_WIDTH = 2
     RING_ROWS_PER_SLOT = 5
 
-    def __init__(self, full, host_slabs, ring_start: int, proposal_start: int, device):
+    def __init__(
+        self, full, host_slabs, ring_start: int, proposal_start: int, device,
+        *, verify_width: int = 2,
+    ):
+        if verify_width not in (2, 3):
+            raise ValueError("verify commit supports widths two and three")
+        self.verify_width = verify_width
         self.device = torch.device(device)
         self._full = full
         self._host_slabs = host_slabs
@@ -214,7 +217,7 @@ class PackedVerifyCommit:
             or self.ring_start + self.num_slots * self.RING_ROWS_PER_SLOT
             > self.raw_rows
             or self.proposal_start < 0
-            or self.proposal_start + self.num_slots * self.VERIFY_WIDTH
+            or self.proposal_start + self.num_slots * self.verify_width
             > self.raw_rows
         ):
             raise ValueError("verify commit ring/proposal rows exceed the raw pool")
@@ -257,12 +260,12 @@ class PackedVerifyCommit:
         lengths: torch.Tensor,
         accept_indices: torch.Tensor,
     ):
-        """Asynchronously append 1-2 accepted proposal rows for each request.
+        """Asynchronously append the accepted prefix for each request.
 
         ``slots`` contains physical lease slots, ``lengths`` contains each
         request's pre-verify sequence length. ``accept_indices`` is EAGLE's
-        device result with two columns. The caller validates that the first
-        row is retained and the second column is either retained or -1.
+        device result with one column per proposal. The caller validates that
+        the first row is retained and rejected columns form a suffix of -1s.
 
         Returns an event recorded after the sole kernel launch. Host code that
         reads a newly closed C4 record must wait on this event first.
@@ -272,7 +275,7 @@ class PackedVerifyCommit:
             or lengths.ndim != 1
             or not 1 <= slots.numel() <= self.num_slots
             or lengths.numel() != slots.numel()
-            or accept_indices.shape != (slots.numel(), self.VERIFY_WIDTH)
+            or accept_indices.shape != (slots.numel(), self.verify_width)
         ):
             raise ValueError(
                 "verify commit inputs must contain one fixed-width record per request"
@@ -310,6 +313,7 @@ class PackedVerifyCommit:
             HOST_BLOCKS=self.host_blocks,
             RING_START=self.ring_start,
             PROPOSAL_START=self.proposal_start,
+            WIDTH=self.verify_width,
             TOKEN_BYTES=self.token_bytes,
             PLANE_BYTES=self.plane_bytes,
             ITEM_BYTES=self.item_bytes,
