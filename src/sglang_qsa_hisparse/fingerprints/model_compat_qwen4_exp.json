@@ -8,6 +8,15 @@
     "qualname": "OpenAIServingChat._apply_jinja_template",
     "sha256": "999cfeedf2fef4e654e1246185224af2a99a2584f8d2ab2e53ca1507f0357f2f"
   },
+  "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._canonicalize_tool_message_order": {
+    "def_line": 909,
+    "file": "sglang/srt/entrypoints/openai/serving_chat.py",
+    "first_line": 908,
+    "kind": "function",
+    "module_sha256": "02e63c85ca8ed730b47541a4d5111402d436552df2a6c056517ea588392cd2bb",
+    "qualname": "OpenAIServingChat._canonicalize_tool_message_order",
+    "sha256": "ed6e57056955e21c93648da8a4e0b6b4604b5a94e4f59f3921ee557c5d56ab61"
+  },
   "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._patch_reasoning_skip_special_tokens": {
     "def_line": 3382,
     "file": "sglang/srt/entrypoints/openai/serving_chat.py",

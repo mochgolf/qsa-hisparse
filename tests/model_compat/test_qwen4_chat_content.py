@@ -28,6 +28,7 @@ def test_qwen4_native_fallback_preserves_image_order_and_url():
     manager.load_chat_template(tokenizer, None, "checkpoint")
     assert manager.jinja_template_content_format == "string"
     _use_qwen4_multimodal_content(None, manager, tokenizer, None, "checkpoint")
+    assert manager.jinja_template_may_reorder_tool_results
 
     images = []
     message = process_content_for_template_format(
@@ -74,3 +75,4 @@ def test_only_the_multimodal_qwen4_fallback_is_changed(
         None, manager, tokenizer, explicit_template, "checkpoint"
     )
     assert manager.jinja_template_content_format == "string"
+    assert not manager.jinja_template_may_reorder_tool_results

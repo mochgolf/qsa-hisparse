@@ -110,6 +110,7 @@ _TEMPLATE_MANAGER = "sglang.srt.parser.template_manager.TemplateManager"
     depends=(
         f"{_TEMPLATE_MANAGER}._resolve_hf_chat_template",
         f"{_SERVING_CHAT}._apply_jinja_template",
+        f"{_SERVING_CHAT}._canonicalize_tool_message_order",
     ),
     reason=(
         "The Qwen4 tokenizer implements chat rendering in Python and has no Jinja "
@@ -135,6 +136,9 @@ def _use_qwen4_multimodal_content(
     text_config = getattr(config, "text_config", config)
     if getattr(text_config, "source_model_type", None) == "qwen4_moe":
         self._jinja_template_content_format = "openai"
+        # The native encoder orders results by call ID before rendering. Match
+        # that order when collecting media for the rendered placeholders.
+        self._jinja_template_may_reorder_tool_results = True
 
 
 # E01, verbatim; H08 uses it as the default for stable.
