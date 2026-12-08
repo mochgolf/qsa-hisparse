@@ -494,6 +494,21 @@ module retains registration callbacks and mode/library/bmm lifecycle ownership.
 | D01 | main-only; reference HC fallback | Preserve reference compiled HC GEMMs when deterministic inference enables CUDA batch-invariant dispatch. Main #42087 adds `mm.out`, which changes both unchanged Inductor HC GEMMs before GDN0. Both TP ranks reproduce P with that sole registration and recover F without it on exact saved F/P inputs and weights | model_compat: target-model arithmetic with HiSparse unset | `sglang.srt.batch_invariant_ops.batch_invariant_ops.enable_batch_invariant_mode` | around: for the target CUDA model, initialize the native mode/library and optional bmm fallback with every current registration except `mm.out`; delegate other models/devices and already enabled initialization. Native disable retains lifecycle ownership. No global `Library.impl` interception. Full native module fingerprint guards the explicit callback list | native `disable_batch_invariant_mode`, current registered callbacks, `get_dispatch_device_backend`; full module source | W4 | #42087 overlap |
 | D02 | main-only; reference shared gate | Preserve reference shared-expert gate reduction geometry under global batch-invariant mode: width2560 uses 16 warps for rows below1024, 8 otherwise; main #42087 caps all global-mode calls at8 | model_compat: target NVIDIA CUDA arithmetic with HiSparse unset | `sglang.kernels.ops.elementwise.elementwise._launch_fused_gate_sigmoid_mul` | around: only target NVIDIA CUDA calls with global mode enabled run the frozen reference launcher on the native kernel; other calls delegate. The reference helper digest guards all local launch constants; full-module target and native kernel fingerprints guard the dependency | native `_fused_gate_sigmoid_mul_add_kernel`, `is_arch_support_pdl`, `is_batch_invariant_mode_enabled`, `is_cuda` | W4 | #42087 overlap |
 
+## 10. Qwen4 speculative P2 changes
+
+These plugin-only rows have no reference hunk in Appendix A.
+
+| Row | Source | Behavior | Feature | Target | Hook | Dependencies | Owner | Upstream |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Q14 | SGLang #47051 | Retain two pending index-key groups for speculative P2 | hisparse | `sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots` | around | K02 | W4 | follow-up |
+| Q15 | SGLang #47051 | Read members from the matching widened pending ring | hisparse | `sglang.srt.layers.attention.qsa.metadata.build_group_ring_slots` | around | Q14 | W4 | follow-up |
+| Q16 | SGLang #47051 | Use the widened addresses in the replay index metadata | hisparse | `sglang.srt.layers.attention.qsa.graph_metadata.launch_graph_metadata` | after | Q14, Q15 | W4 | follow-up |
+| Q17 | SGLang #47051 | Use the widened addresses for the MTP draft graphs | hisparse | `sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata` | after | Q14, Q15 | W4 | follow-up |
+| D03 | Qwen4 MTP | Optionally score a compact BF16 draft vocabulary with native EAGLE token remapping | hisparse | `sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.init_lm_head` | after | native EAGLE logits, draft-extend graph and vocab-parallel head | W4 | plugin-only |
+| D04 | skinny86 | Capture the Qwen4 MTP draft-only scope for SM89 BF16 projections | model_compat | `sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward` | around | D05 | W4 | plugin-only |
+| D05 | skinny86 | Select tuned SM89 small-batch BF16 projections with FP32 partials and ordered reduction | model_compat | `sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply` | around | D04 | W4 | plugin-only |
+| D06 | Qwen4 MTP | Finish deferred host verification after the draft graph is queued | hisparse | `sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.forward_batch_generation` | around | PackedVerifyCommit, QSA P2 non-overlap scheduling | W4 | plugin-only |
+
 ## Appendix A. Hunk → row map (every hunk exactly once)
 
 Reference since Phase 5: production `897286b12a` against its upstream base
@@ -843,6 +858,9 @@ configuration; the old Z02 copy would discard it.
   together; #45462's inactive-prefix-count ABI and #46134's fused activation
   are not mixed into the reference kernel. H08 follows the `hc_mix_splitk`
   module relocation while keeping the stable reference arithmetic.
+  With `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1`, P2 W4A16 prefill batches
+  over 32 rows with 256 local experts and BF16 scales sort routes by flattened
+  route index within each expert. The fast tiled split-K GEMM still runs.
 - E08 selectively includes #38900's nonlocal warning boolean (head
   `9f0056b7889362b66d899c5797bf527f034d85a0`): the nested loader no longer
   owns itself, releasing the pre-repack parameter snapshot before cyclic GC.

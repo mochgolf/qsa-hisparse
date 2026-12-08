@@ -106,9 +106,32 @@ graph, disabled prefill graph, and `--disable-overlap-schedule`.
 For two top-1 draft steps, use `--speculative-num-steps 2` with
 `--speculative-num-draft-tokens 3`. The target verifies all three rows in
 one graph replay and commits the accepted prefix to the offloaded KV cache.
-This recipe is experimental. In deterministic dual-GPU tests at 128K,
-the 26-token recall answer matched and the longer archive answer diverged
-from the one-step recipe at token 286.
+The target and draft QSA indexers keep two pending C4 key groups so a
+proposal crossing a group boundary preserves the earlier group's keys.
+With this fix, a deterministic dual-GPU run of a 128,345-token input
+produced the same 801 output tokens with one and two draft steps.
+
+Set `SGLANG_QSA_MTP_DRAFT_VOCAB` to the absolute path of a JSON list of
+unique target token IDs to enable a compact BF16 draft head. The target
+evaluates the full vocabulary. This option requires the built-in Qwen4 MTP
+model and excludes rejection sampling, LoRA, PP and DP attention.
+
+Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
+small-batch projections in draft decode and draft extend.
+
+Set `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1` to keep the expert route order
+stable in large P2 W4A16 prefill batches. The fast QSA top-k path can
+still differ between repeated greedy runs.
+
+Set `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1` with P2 offload and light
+observation to enqueue draft extend before waiting for the acceptance
+copy to the host. The device commit checks the accepted prefix before
+writing KV rows.
+
+The tuned dual-GPU profile also sets
+`SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1`,
+`SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED=1`, and
+`SGLANG_OPT_SCHEDULER_SHM_SYNC=1`.
 
 ## Validation
 

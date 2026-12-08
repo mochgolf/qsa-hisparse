@@ -1,0 +1,29 @@
+{
+  "sglang.srt.speculative.eagle_post_verify_graphs.EaglePostVerifyGraphs.run": {
+    "def_line": 54,
+    "file": "sglang/srt/speculative/eagle_post_verify_graphs.py",
+    "first_line": 54,
+    "kind": "function",
+    "module_sha256": "5ebc4c497fbb6b52cac51588e7fa47328a6d814d12b36fab6f7e9b39c3c046c8",
+    "qualname": "EaglePostVerifyGraphs.run",
+    "sha256": "f81569aa308f161f384b65600393355a11e0c8d20c5e94e66dcea6aac8c6f3e4"
+  },
+  "sglang.srt.speculative.eagle_worker_common.prepare_for_draft_extend": {
+    "def_line": 114,
+    "file": "sglang/srt/speculative/eagle_worker_common.py",
+    "first_line": 114,
+    "kind": "function",
+    "module_sha256": "3f6e26bb2736ed03482077beaf609fdd07157249abf353d505b30fc5e5ee7766",
+    "qualname": "prepare_for_draft_extend",
+    "sha256": "69b8dc2f753115ac860bb46b6e91454c836e32a53a68efe6690420cc9df17d6a"
+  },
+  "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.forward_batch_generation": {
+    "def_line": 1483,
+    "file": "sglang/srt/speculative/eagle_worker_v2.py",
+    "first_line": 1483,
+    "kind": "function",
+    "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
+    "qualname": "EAGLEWorkerV2.forward_batch_generation",
+    "sha256": "ad7256965866ebe675fe71682f70bcefc4a303249a831e6ff5ac5ff1fe9fdb90"
+  }
+}

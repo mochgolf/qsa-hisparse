@@ -96,6 +96,20 @@ def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap(width, leng
     initial = [(k.cpu(), v.cpu()) for k, v in zip(keys, values)]
     full = SimpleNamespace(k_buffer=keys, v_buffer=values)
     commit = PackedVerifyCommit(full, host, ring_start, proposal_start, device, verify_width=width)
+
+    # The deferred host-readback path must never write a malformed prefix to KV.
+    indices = [[1] + [-1] * (width - 1), [width] + [-1] * (width - 2) + [2 * width]]
+    rejected = commit.commit(
+        torch.tensor([1, 0], dtype=torch.int32, device=device),
+        torch.tensor(lengths, dtype=torch.int32, device=device),
+        torch.tensor(indices, dtype=torch.int32, device=device),
+    )
+    rejected.synchronize()
+    for layer, (key, value) in enumerate(initial):
+        assert torch.equal(keys[layer].cpu(), key)
+        assert torch.equal(values[layer].cpu(), value)
+    assert not host.any()
+
     accepted = [
         list(range(row * width, row * width + count)) + [-1] * (width - count)
         for row, count in enumerate(counts)

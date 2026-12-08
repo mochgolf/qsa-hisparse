@@ -143,6 +143,15 @@ class QSAHiSparseRuntime:
         self.verify_active = False
         self.verify_graph_enabled = self.graph_enabled and self.verify_width > 0
         self.verify_graph_replayed = False
+        self.defer_verify_host_commit = (
+            self.verify_graph_enabled and not self.strict
+            and os.environ.get("SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT") == "1"
+        )
+        self.pending_verify_host_commit = None
+        self.verify_host_indices = None
+        self.verify_host_ready = (
+            torch.cuda.Event() if self.defer_verify_host_commit else None
+        )
         self.ITEM = self.geometry.item_bytes
         self.max_requests = int(runner.server_args.max_running_requests)
         self.graph_batch_sizes = tuple(range(1, self.max_requests + 1))
@@ -770,6 +779,7 @@ class QSAHiSparseRuntime:
             self.graph_batch = None
             if getattr(self, "verify_graph_enabled", False):
                 self.verify_active = self.verify_graph_replayed = False
+                self.pending_verify_host_commit = None
                 self.raw_write_locs = None
 
     def finish_graph_replay(self, count, *, native_key=None, native_backend=None):
@@ -1668,15 +1678,44 @@ class QSAHiSparseRuntime:
         width = self.verify_width
         if accept_indices.shape != (len(self.batch_requests), width):
             raise RuntimeError("QSA P2 verify result does not match the scheduled chain shape")
-        rows = accept_indices.tolist()
-
-        keep = []
-        for i, (row, req, state) in enumerate(zip(rows, batch.reqs, self.batch_requests)):
+        for req, state in zip(batch.reqs, self.batch_requests):
             if self._request(req.kv.req_pool_idx, req.rid) is not state:
                 raise RuntimeError("QSA P2 acceptance belongs to a different lease")
+
+        if graph and getattr(self, "defer_verify_host_commit", False):
+            self._submit_verify_host_commit(accept_indices)
+            self._commit_verify_graph(accept_indices)
+        else:
+            keep = self._verify_prefix_lengths(accept_indices.tolist())
+            if graph:
+                self._commit_verify_graph(accept_indices)
+            for state, count in zip(self.batch_requests, keep):
+                if graph:
+                    state.seq_len += count
+                else:
+                    scratch = self.slots.verify_slice(state.lease)
+                    for j in range(count):
+                        state.seq_len += 1
+                        destination = self.slots.ring_write_location(state.lease, state.seq_len)
+                        for li, (keys, values) in enumerate(zip(self.full.k_buffer, self.full.v_buffer)):
+                            keys[destination].copy_(keys[scratch.start + j])
+                            values[destination].copy_(values[scratch.start + j])
+                            if state.seq_len % 4 == 0:
+                                state._write_back_group(li)
+                self._publish_verify_progress(state, count)
+        self.verify_active = False
+        self.raw_write_locs = None
+        if graph:
+            if not getattr(self, "defer_verify_host_commit", False):
+                self.graph_batch = None
+            self.verify_graph_replayed = False
+
+    def _verify_prefix_lengths(self, rows):
+        width = self.verify_width
+        keep = []
+        for i, row in enumerate(rows):
             count = sum(index >= 0 for index in row)
-            # Top-1 EAGLE keeps a prefix. Its first input is already the
-            # target's token, and the remaining inputs are draft proposals.
+            # Top-1 EAGLE keeps a prefix beginning with the target token.
             if (
                 not 1 <= count <= width
                 or row[:count] != list(range(i * width, i * width + count))
@@ -1684,33 +1723,41 @@ class QSAHiSparseRuntime:
             ):
                 raise RuntimeError(f"QSA P2 expected an accepted draft prefix, got {row}")
             keep.append(count)
+        return keep
 
-        if graph:
-            self._commit_verify_graph(accept_indices)
-        for state, count in zip(self.batch_requests, keep):
-            if graph:
-                state.seq_len += count
-            else:
-                scratch = self.slots.verify_slice(state.lease)
-                for j in range(count):
-                    state.seq_len += 1
-                    destination = self.slots.ring_write_location(state.lease, state.seq_len)
-                    for li, (keys, values) in enumerate(zip(self.full.k_buffer, self.full.v_buffer)):
-                        keys[destination].copy_(keys[scratch.start + j])
-                        values[destination].copy_(values[scratch.start + j])
-                        if state.seq_len % 4 == 0:
-                            state._write_back_group(li)
-            state.decode_steps += 1
-            state.compressed_len.fill_(state.seq_len // 4)
-            self.record(
-                "verify_commit", state.lease,
-                accepted_drafts=count - 1, committed_length=state.seq_len,
+    def _publish_verify_progress(self, state, count):
+        state.decode_steps += 1
+        state.compressed_len.fill_(state.seq_len // 4)
+        self.record(
+            "verify_commit", state.lease,
+            accepted_drafts=count - 1, committed_length=state.seq_len,
+        )
+
+    def _submit_verify_host_commit(self, accept_indices):
+        if self.pending_verify_host_commit is not None:
+            raise RuntimeError("Previous QSA P2 acceptance still owns its host staging buffer")
+        if self.verify_host_indices is None:
+            self.verify_host_indices = torch.empty(
+                (self.max_requests, self.verify_width),
+                dtype=accept_indices.dtype, device="cpu", pin_memory=True,
             )
-        self.verify_active = False
-        self.raw_write_locs = None
-        if graph:
-            self.graph_batch = None
-            self.verify_graph_replayed = False
+        host_rows = self.verify_host_indices[:len(self.batch_requests)]
+        host_rows.copy_(accept_indices, non_blocking=True)
+        self.verify_host_ready.record(torch.cuda.current_stream(self.device))
+        self.pending_verify_host_commit = tuple(self.batch_requests)
+
+    def finish_verify_host_commit(self):
+        states = self.pending_verify_host_commit
+        if states is None:
+            return
+        self.verify_host_ready.synchronize()
+        self.pending_verify_host_commit = None
+        for state, count in zip(
+            states, self._verify_prefix_lengths(self.verify_host_indices[:len(states)].tolist())
+        ):
+            state.seq_len += count
+            self._publish_verify_progress(state, count)
+        self.graph_batch = None
 
     def _commit_verify_graph(self, accept_indices):
         miss_bytes = self.verify_cache.miss_bytes

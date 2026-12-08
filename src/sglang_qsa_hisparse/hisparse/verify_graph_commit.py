@@ -42,11 +42,17 @@ def _commit_verify_rows(
 
     slot = tl.load(SLOTS + row).to(tl.int32)
     prefix_len = tl.load(LENGTHS + row).to(tl.int32)
+    first = row * WIDTH
+    prefix_valid = tl.load(ACCEPT_INDICES + first) == first
     accept_count = tl.full((), 1, tl.int32)
     for j in tl.static_range(1, WIDTH):
-        accept_count += (tl.load(ACCEPT_INDICES + row * WIDTH + j) >= 0).to(tl.int32)
+        index = tl.load(ACCEPT_INDICES + first + j)
+        accepted = index == first + j
+        prefix_valid &= (index == -1) | (accepted & (accept_count == j))
+        accept_count += accepted.to(tl.int32)
     valid = (
-        (slot >= 0)
+        prefix_valid
+        & (slot >= 0)
         & (slot < NUM_SLOTS)
         & (prefix_len >= 0)
         & (prefix_len + accept_count <= HOST_BLOCKS * 4)
@@ -266,6 +272,7 @@ class PackedVerifyCommit:
         request's pre-verify sequence length. ``accept_indices`` is EAGLE's
         device result with one column per proposal. The caller validates that
         the first row is retained and rejected columns form a suffix of -1s.
+        The device also checks this before writing either KV backing.
 
         Returns an event recorded after the sole kernel launch. Host code that
         reads a newly closed C4 record must wait on this event first.

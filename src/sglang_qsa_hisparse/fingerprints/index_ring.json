@@ -1,0 +1,38 @@
+{
+  "sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata": {
+    "def_line": 291,
+    "file": "sglang/srt/layers/attention/qsa/graph_metadata.py",
+    "first_line": 291,
+    "kind": "function",
+    "module_sha256": "aa5925eb0f0984708c227d808b2e46f7507d87841d20b4282f0aeb5484b29683",
+    "qualname": "launch_draft_graph_metadata",
+    "sha256": "34f5a989b62a577fe8f663742617a359d7f25d48d800bfe07ff16e437b1deac0"
+  },
+  "sglang.srt.layers.attention.qsa.graph_metadata.launch_graph_metadata": {
+    "def_line": 158,
+    "file": "sglang/srt/layers/attention/qsa/graph_metadata.py",
+    "first_line": 158,
+    "kind": "function",
+    "module_sha256": "aa5925eb0f0984708c227d808b2e46f7507d87841d20b4282f0aeb5484b29683",
+    "qualname": "launch_graph_metadata",
+    "sha256": "5319981f430ed4638c914f821ef2366f0f0622608b753d3eee17f6fee6b2cc25"
+  },
+  "sglang.srt.layers.attention.qsa.metadata.build_group_ring_slots": {
+    "def_line": 266,
+    "file": "sglang/srt/layers/attention/qsa/metadata.py",
+    "first_line": 266,
+    "kind": "function",
+    "module_sha256": "84105bc31aa3621887ef92fe44724b9077c175b54a9c95928bc97081cddca889",
+    "qualname": "build_group_ring_slots",
+    "sha256": "fa892967f6e5724b5e98108874cda8c32abaf7b429b9491d7e1ba73f5a884577"
+  },
+  "sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots": {
+    "def_line": 243,
+    "file": "sglang/srt/layers/attention/qsa/metadata.py",
+    "first_line": 243,
+    "kind": "function",
+    "module_sha256": "84105bc31aa3621887ef92fe44724b9077c175b54a9c95928bc97081cddca889",
+    "qualname": "build_pending_ring_slots",
+    "sha256": "c2155c8f467a7b8bf3a7f6e5e9148396d76e85d7cbea27a96af7ecc13cddef56"
+  }
+}

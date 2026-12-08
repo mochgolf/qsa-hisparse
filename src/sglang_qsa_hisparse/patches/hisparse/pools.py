@@ -212,13 +212,16 @@ def _build_hybrid_linear_kv_pool(
         pool_class = HybridLinearKVPool
         extra_args["use_mla"] = self.use_mla_backend
     else:
+        from sglang_qsa_hisparse.patches.hisparse.index_ring import pending_group_count
+
         pool_class = QSATokenToKVPool
+        request_slots = req_to_token_pool.req_to_token.shape[0]
         extra_args.update(
             qsa_index_kv_heads=qsa_profile.kv_heads,
             qsa_index_head_dim=qsa_profile.head_dim,
             qsa_compress_ratio=qsa_profile.compress_ratio,
             qsa_token_topk=qsa_profile.budget,
-            num_request_slots=req_to_token_pool.req_to_token.shape[0],
+            num_request_slots=request_slots * pending_group_count(),
             qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
         )
         # The EAGLE draft runner has its own native QSA pool but shares the
@@ -271,6 +274,10 @@ def _build_hybrid_linear_kv_pool(
         post_capture_active=self.post_capture_kv_active and quant_method is None,
         **extra_args,
     )
+    if qsa_profile is not None:
+        # The pinned constructor uses num_request_slots to size the pending
+        # buffers. The public count still describes scheduler request slots.
+        token_to_kv_pool.qsa_num_request_slots = request_slots
     return token_to_kv_pool
 
 
