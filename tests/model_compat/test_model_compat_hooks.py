@@ -54,7 +54,7 @@ REPLACE_COPIES = {
 
 def test_w5_rows_activate_on_the_pin(compat):
     assert {spec.row for spec in compat.specs} == {
-        "J03", "Z01", "Z03", "Z04", "H06", "H08", "E03", "E06", "E07", "E08"
+        "J03", "Z01", "Z03", "Z04", "H06", "H08", "H09", "E03", "E06", "E07", "E08"
     }
     # The pinned op itself is untouched; only module bindings are patched.
     original = compat.originals[FUSED_MARLIN_MOE]
@@ -184,7 +184,7 @@ def test_hc_decode_scope_changes_only_the_fused_launch(compat, target, monkeypat
         (1, 8192), (256, 8192), (8192, 256)
     ))
     calls = []
-    monkeypatch.setattr(hc_mix, "fused_hc_mix", _recorder("fixed", calls))
+    monkeypatch.setattr(hc_mix, "fused_hc_mix_sm89_ordered", _recorder("fixed", calls))
     original = _recorder("native", calls)
 
     def mix(*args):
@@ -192,7 +192,7 @@ def test_hc_decode_scope_changes_only_the_fused_launch(compat, target, monkeypat
 
     hyperconnection._decode_hc_mix_scope(mix, object(), ids, None, batch)
     mix()
-    fixed = ("fixed", (x, down, up, 4, 2048), {"stable": True, "stable_splits": 32})
+    fixed = ("fixed", (x, down, up), {})
     native = ("native", (x, down, up, 4, 2048), {})
     assert calls == [fixed if ordered else native, native]
 

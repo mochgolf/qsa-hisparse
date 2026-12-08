@@ -132,7 +132,7 @@ class ForkGatedResidual:
         "runs the plugin copy of the fork's fused_hc_mix "
         "(sglang_qsa_hisparse.kernels.hc_mix.fused_hc_mix, verbatim). The optional "
         "single-row Ada path uses FP32 reductions without a grid barrier. "
-        "H09 selects fixed-order split-K for TP1 P2 decode on Ada. "
+        "H09 selects fixed-order split-K with scratch reuse for TP1 P2 decode on Ada. "
         "model_compat: stable HC under deterministic "
         "inference. Scope (rule 9): stable=True is passed only by H08's copy, "
         "and is honored only when target_model_active(). Upstream moved the "
@@ -168,15 +168,14 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
     elif (
         _ordered_decode_mix.get()
         and (hc, hs) == (4, 2048)
+        and hyper_input_normed.shape[-1] == 8192
         and w_down.shape == (256, 8192)
         and w_up.shape == (8192, 256)
         and hyper_input_normed.dtype == torch.bfloat16
         and fork_hc_mix.fused_hc_mix_supported(hyper_input_normed, w_down, w_up, stable=True)
     ):
         # One partial per original 256-wide K tile, accumulated in tile order.
-        return fork_hc_mix.fused_hc_mix(
-            hyper_input_normed, w_down, w_up, hc, hs, stable=True, stable_splits=32
-        )
+        return fork_hc_mix.fused_hc_mix_sm89_ordered(hyper_input_normed, w_down, w_up)
     return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)
 
 

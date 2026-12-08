@@ -10,6 +10,8 @@ imported from the pinned module.
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -329,6 +331,34 @@ def _hc_mix_stable_persistent_kernel(
         tl.store(counters_ptr + 0, 0)
         tl.store(counters_ptr + 1, 0)
         tl.store(counters_ptr + 2, 0)
+
+
+@cache
+def _device_sm_count(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def fused_hc_mix_sm89_ordered(x, w_down, w_up):
+    """Launch the fixed-order Qwen4 HC geometry with one scratch allocation."""
+    rows, width = x.shape
+    hidden_size, lowrank = 2048, 256
+    out = x.new_empty((rows, hidden_size))
+    if rows == 0:
+        return out
+
+    rows_pad, splits = 16, 32
+    num_ctas = _device_sm_count(x.device)
+    partials = torch.empty((splits, rows_pad, lowrank), dtype=torch.float32, device=x.device)
+    # Each reduction CTA owns disjoint columns and consumes its split 0
+    # entries before writing the sum there. The up projection starts after
+    # the existing grid barrier, when split 0 contains the full down result.
+    _hc_mix_stable_persistent_kernel[(num_ctas,)](
+        x, w_down, w_up, partials, partials, out, _get_counters(x.device),
+        width, lowrank, hidden_size, rows, num_ctas, 0.25,
+        ROWS=rows_pad, HC=4, BLOCK_N=32, BLOCK_K=256, BLOCK_J=32, BLOCK_R=64,
+        SPLITS=splits, num_warps=8,
+    )
+    return out
 
 
 def fused_hc_mix_supported(
