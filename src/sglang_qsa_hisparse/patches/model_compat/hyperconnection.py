@@ -1,8 +1,7 @@
-"""Stable HC mixing under deterministic inference (inventory H05, H06, H08).
+"""Stable HC mixing under deterministic inference and TP1 P2 decode.
 
-All three rows change Qwen4Exp's HC mix under deterministic inference with
-HiSparse unset, so they belong to ``model_compat`` (PLAN.md rule 1), and they
-delegate to the pinned code unless ``scope.target_model_active()`` (rule 9).
+The hooks belong to model_compat and delegate to the pinned code for
+out-of-scope models.
 H07 (the base-class ``mix`` signature) is dropped: ``GatedResidual``, the only
 subclass, overrides ``mix`` and nothing passes ``stable`` to the base.
 
@@ -17,10 +16,12 @@ needs no hook.
 """
 
 import os
+from contextvars import ContextVar
 
 import torch
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix
+from sglang.srt.runtime_context import get_parallel
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels import hc_mix as fork_hc_mix
@@ -30,6 +31,7 @@ from sglang_qsa_hisparse.patching import patch
 
 _HC_MIX = "sglang.kernels.ops.gemm.hc_mix"
 _GATED_RESIDUAL = "sglang.srt.layers.hyperconnection.GatedResidual"
+_ordered_decode_mix = ContextVar("qsa_ordered_decode_mix", default=False)
 
 
 class ForkGatedResidual:
@@ -130,6 +132,7 @@ class ForkGatedResidual:
         "runs the plugin copy of the fork's fused_hc_mix "
         "(sglang_qsa_hisparse.kernels.hc_mix.fused_hc_mix, verbatim). The optional "
         "single-row Ada path uses FP32 reductions without a grid barrier. "
+        "H09 selects fixed-order split-K for TP1 P2 decode on Ada. "
         "model_compat: stable HC under deterministic "
         "inference. Scope (rule 9): stable=True is passed only by H08's copy, "
         "and is honored only when target_model_active(). Upstream moved the "
@@ -162,7 +165,46 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
                 hyper_input_normed, packed_down, packed_up
             )
         return fork_hc_mix.fused_hc_mix_sm89_b1(hyper_input_normed, w_down, w_up)
+    elif (
+        _ordered_decode_mix.get()
+        and (hc, hs) == (4, 2048)
+        and w_down.shape == (256, 8192)
+        and w_up.shape == (8192, 256)
+        and hyper_input_normed.dtype == torch.bfloat16
+        and fork_hc_mix.fused_hc_mix_supported(hyper_input_normed, w_down, w_up, stable=True)
+    ):
+        # One partial per original 256-wide K tile, accumulated in tile order.
+        return fork_hc_mix.fused_hc_mix(
+            hyper_input_normed, w_down, w_up, hc, hs, stable=True, stable_splits=32
+        )
     return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)
+
+
+@patch(
+    "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward",
+    "around",
+    feature=MODEL_COMPAT,
+    row="H09",
+    depends=("sglang.srt.runtime_context.get_parallel", f"{_HC_MIX}.fused_hc_mix"),
+    reason="Select the fixed-order HC down projection in Ada TP1 P2 decode and speculative steps.",
+)
+def _decode_hc_mix_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
+    mode = forward_batch.forward_mode
+    if (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
+        or not (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
+        or not input_ids.is_cuda
+        or get_parallel().tp_size != 1
+        or torch.compiler.is_compiling()
+        or torch.cuda.get_device_capability(input_ids.device) != (8, 9)
+        or not scope.target_model_active()
+    ):
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    token = _ordered_decode_mix.set(True)
+    try:
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    finally:
+        _ordered_decode_mix.reset(token)
 
 
 @patch(

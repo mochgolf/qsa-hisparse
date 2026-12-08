@@ -18,21 +18,22 @@ HIDDEN_SIZE = 2560
 LOWRANK = 320
 
 
-def _make_inputs(num_tokens: int, dtype: torch.dtype):
+def _make_inputs(num_tokens: int, dtype: torch.dtype, hidden_size: int, lowrank: int):
     torch.manual_seed(0)
-    x = torch.randn(num_tokens, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda")
+    x = torch.randn(num_tokens, HC_COUNT * hidden_size, dtype=dtype, device="cuda")
     w_down = (
-        torch.randn(LOWRANK, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.02
+        torch.randn(lowrank, HC_COUNT * hidden_size, dtype=dtype, device="cuda") * 0.02
     )
     w_up = (
-        torch.randn(HC_COUNT * HIDDEN_SIZE, LOWRANK, dtype=dtype, device="cuda") * 0.02
+        torch.randn(HC_COUNT * hidden_size, lowrank, dtype=dtype, device="cuda") * 0.02
     )
     return x, w_down, w_up
 
 
 @pytest.mark.gpu
-def test_stable_fused_hc_mix_is_exact_across_batch_sizes(compat, target):
-    x, w_down, w_up = _make_inputs(8, torch.bfloat16)
-    one = fused_hc_mix(x[:1], w_down, w_up, HC_COUNT, HIDDEN_SIZE, stable=True)
-    eight = fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE, stable=True)
+@pytest.mark.parametrize("hidden_size,lowrank,splits", [(HIDDEN_SIZE, LOWRANK, 4), (2048, 256, 32)])
+def test_stable_fused_hc_mix_is_exact_across_batch_sizes(compat, target, hidden_size, lowrank, splits):
+    x, w_down, w_up = _make_inputs(8, torch.bfloat16, hidden_size, lowrank)
+    one = fused_hc_mix(x[:1], w_down, w_up, HC_COUNT, hidden_size, stable=True, stable_splits=splits)
+    eight = fused_hc_mix(x, w_down, w_up, HC_COUNT, hidden_size, stable=True, stable_splits=splits)
     assert torch.equal(one, eight[:1])

@@ -373,6 +373,16 @@
       ],
       "attach": []
     },
+    "H09": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "I1": {
       "feature": "hisparse",
       "patches": [

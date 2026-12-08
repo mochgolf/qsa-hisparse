@@ -16,6 +16,7 @@ from torch import nn
 from sglang.kernels.ops.gemm import hc_mix as pinned_hc_mix
 from sglang.srt.layers import hyperconnection as pinned_hyperconnection
 from sglang.srt.layers.hyperconnection import GatedResidual
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.models import qwen4_exp as pinned_qwen4_exp
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.kernels import hc_mix
@@ -159,6 +160,41 @@ def test_stable_hc_mix_launch_runs_the_fork_copy_only_for_the_target(monkeypatch
         ("pinned", stable, {"stable": True}),
         ("pinned", stable, plain),
     ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "tp", "ordered"),
+    [
+        (ForwardMode.EXTEND, 1, False),
+        (ForwardMode.DECODE, 1, True),
+        (ForwardMode.TARGET_VERIFY, 1, True),
+        (ForwardMode.DRAFT_EXTEND_V2, 1, True),
+        (ForwardMode.DECODE, 2, False),
+    ],
+)
+def test_hc_decode_scope_changes_only_the_fused_launch(compat, target, monkeypatch, mode, tp, ordered):
+    monkeypatch.setenv("SGLANG_QSA_HISPARSE_V3", "p2-offload")
+    monkeypatch.delenv("SGLANG_QSA_SM89_B1_HC_MIX", raising=False)
+    monkeypatch.setattr(hyperconnection, "get_parallel", lambda: SimpleNamespace(tp_size=tp))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    monkeypatch.setattr(hc_mix, "fused_hc_mix_supported", lambda *a, **kw: True)
+    ids = SimpleNamespace(is_cuda=True, device="cuda:0")
+    batch = SimpleNamespace(forward_mode=mode)
+    x, down, up = (SimpleNamespace(shape=s, dtype=torch.bfloat16) for s in (
+        (1, 8192), (256, 8192), (8192, 256)
+    ))
+    calls = []
+    monkeypatch.setattr(hc_mix, "fused_hc_mix", _recorder("fixed", calls))
+    original = _recorder("native", calls)
+
+    def mix(*args):
+        hyperconnection._fused_hc_mix(original, x, down, up, 4, 2048)
+
+    hyperconnection._decode_hc_mix_scope(mix, object(), ids, None, batch)
+    mix()
+    fixed = ("fixed", (x, down, up, 4, 2048), {"stable": True, "stable_splits": 32})
+    native = ("native", (x, down, up, 4, 2048), {})
+    assert calls == [fixed if ordered else native, native]
 
 
 def test_copied_mix_reaches_the_patched_launch_and_the_fork_predicate(compat):
