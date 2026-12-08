@@ -98,6 +98,30 @@ def test_all_filtered_and_strided_pairs():
     assert_contract(ids, align(ids, 8, 512), 8, 512)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "tokens,block,pattern",
+    [(17, 8, "filtered"), (337, 16, "random"), (1369, 48, "random"), (4096, 64, "skewed")],
+)
+def test_marlin_prefill_route_placement(tokens, block, pattern):
+    from sglang_qsa_hisparse.kernels.marlin_prefill_align import moe_align_prefill_routes
+
+    experts = 256
+    gen = torch.Generator().manual_seed(tokens)
+    ids = torch.randint(-1, experts, (tokens, 8), dtype=torch.int32, generator=gen)
+    if pattern == "filtered":
+        ids.fill_(-1)
+    elif pattern == "skewed":
+        ids[: tokens // 2].fill_(8)
+    gpu_ids = ids.cuda()
+    first = moe_align_prefill_routes(gpu_ids, block, experts)
+    assert_contract(ids, first, block, experts)
+    assert all(
+        torch.equal(before, after)
+        for before, after in zip(first, moe_align_prefill_routes(gpu_ids, block, experts))
+    )
+
+
 @pytest.mark.parametrize(
     "published,deterministic,dtype,capability,atomic,broken",
     [

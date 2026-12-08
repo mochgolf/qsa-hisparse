@@ -56,7 +56,7 @@
 @@ -117 +132 @@
 -        validate_configuration(
 +        self.geometry = validate_configuration(
-@@ -123 +138,9 @@
+@@ -123 +138,18 @@
 -        )
 +            model_config=getattr(runner, "model_config", None),
 +        )
@@ -66,15 +66,24 @@
 +        self.verify_active = False
 +        self.verify_graph_enabled = self.graph_enabled and self.verify_width > 0
 +        self.verify_graph_replayed = False
++        self.defer_verify_host_commit = (
++            self.verify_graph_enabled and not self.strict
++            and os.environ.get("SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT") == "1"
++        )
++        self.pending_verify_host_commit = None
++        self.verify_host_indices = None
++        self.verify_host_ready = (
++            torch.cuda.Event() if self.defer_verify_host_commit else None
++        )
 +        self.ITEM = self.geometry.item_bytes
-@@ -198 +221,3 @@
+@@ -198 +230,3 @@
 -        self.slots = QSAHiSparseSlots(self.capacity, 64, self.max_requests)
 +        self.slots = QSAHiSparseSlots(
 +            self.capacity, 64, self.max_requests, verify_width=self.verify_width
 +        )
-@@ -215,0 +241 @@
+@@ -215,0 +250 @@
 +        self.layer_ids = list(self.pool.full_attention_layer_id_mapping)
-@@ -221,3 +247,4 @@
+@@ -221,3 +256,4 @@
 -            or self.full.head_num != 1
 -            or self.full.head_dim != 256
 -            or self.full.layer_num != 12
@@ -82,7 +91,7 @@
 +            or self.full.head_dim != self.geometry.head_dim
 +            or self.full.layer_num != self.geometry.layer_count
 +            or len(self.layer_ids) != self.geometry.layer_count
-@@ -226 +253,6 @@
+@@ -226 +262,6 @@
 -                tuple(t.shape) != (expected_raw + 64, 1, 256)
 +                tuple(t.shape)
 +                != (
@@ -90,14 +99,14 @@
 +                    self.geometry.head_num,
 +                    self.geometry.head_dim,
 +                )
-@@ -234 +265,0 @@
+@@ -234 +274,0 @@
 -        self.layer_ids = list(self.pool.full_attention_layer_id_mapping)
-@@ -254,0 +286,4 @@
+@@ -254,0 +295,4 @@
 +        self.refetch_stats = (
 +            self.path is not None
 +            and os.environ.get("SGLANG_QSA_HISPARSE_V3_REFETCH_STATS") == "1"
 +        )
-@@ -261 +296,6 @@
+@@ -261 +305,6 @@
 -                (self.max_requests, 12, self.capacity // 4, 2048),
 +                (
 +                    self.max_requests,
@@ -105,18 +114,18 @@
 +                    self.capacity // 4,
 +                    self.ITEM,
 +                ),
-@@ -268,0 +309,6 @@
+@@ -268,0 +318,6 @@
 +        if self.verify_width:
 +            # SGLang reserves logical pages through this method when a HiSparse
 +            # coordinator is present. QSA's ordinary allocator already manages
 +            # only logical IDs; the runtime maps raw K/V separately.
 +            allocator = runner.token_to_kv_pool_allocator
 +            allocator.alloc_logical_only = allocator.alloc_extend
-@@ -275,0 +322,3 @@
+@@ -275,0 +331,3 @@
 +        geometry = self._geometry()
 +        self.geometry = geometry
 +        self.ITEM = geometry.item_bytes
-@@ -277,2 +326,7 @@
+@@ -277,2 +335,7 @@
 -            unpack_index(device)[None]
 -            + torch.arange(self.max_requests, device=device)[:, None] * 4096
 +            unpack_index(
@@ -126,12 +135,12 @@
 +            )[None]
 +            + torch.arange(self.max_requests, device=device)[:, None]
 +            * geometry.index_stride
-@@ -281 +335,3 @@
+@@ -281 +344,3 @@
 -            (self.max_requests * 512, 2048), dtype=torch.uint8, device=device
 +            (self.max_requests * geometry.blocks_per_selection, self.ITEM),
 +            dtype=torch.uint8,
 +            device=device,
-@@ -284 +340,9 @@
+@@ -284 +349,9 @@
 -            (self.max_requests, 2, 2048, 1, 256), dtype=torch.uint8, device=device
 +            (
 +                self.max_requests,
@@ -142,7 +151,7 @@
 +            ),
 +            dtype=torch.uint8,
 +            device=device,
-@@ -287 +351,8 @@
+@@ -287 +360,8 @@
 -            (2, self.max_requests * 2052, 1, 256), dtype=torch.uint8, device=device
 +            (
 +                2,
@@ -152,7 +161,7 @@
 +            ),
 +            dtype=torch.uint8,
 +            device=device,
-@@ -342,0 +414,12 @@
+@@ -342,0 +423,12 @@
 +        if getattr(self, "verify_width", 0):
 +            rows = self.max_requests * self.verify_width
 +            self.verify_compact = torch.empty(
@@ -165,12 +174,12 @@
 +            )
 +            self.verify_rows = torch.arange(rows, dtype=torch.int32, device=device)
 +            self.workspace.extend((self.verify_compact, self.verify_table, self.verify_rows))
-@@ -347 +430,3 @@
+@@ -347 +439,3 @@
 -                    (self.max_requests * 2112, 2048), dtype=torch.uint8, device=device
 +                    (self.max_requests * 2112, self.ITEM),
 +                    dtype=torch.uint8,
 +                    device=device,
-@@ -378,0 +464,27 @@
+@@ -378,0 +473,29 @@
 +        if getattr(self, "verify_graph_enabled", False):
 +            from sglang_qsa_hisparse.hisparse.speculative_graph import PackedVerifyCache
 +            from sglang_qsa_hisparse.hisparse.verify_graph_commit import PackedVerifyCommit
@@ -187,6 +196,7 @@
 +                self.device,
 +                heads=self.geometry.head_num,
 +                head_dim=self.geometry.head_dim,
++                verify_width=self.verify_width,
 +                refetch_stats=self.refetch_stats,
 +            )
 +            self.verify_commit = PackedVerifyCommit(
@@ -195,10 +205,11 @@
 +                self.verify_ring_start,
 +                self.verify_proposal_start,
 +                self.device,
++                verify_width=self.verify_width,
 +            )
 +            self.workspace.append(self.graph_verify_locs)
 +            return
-@@ -451 +563,6 @@
+@@ -451 +574,6 @@
 -            self.raw_write_locs = self.batch_write_locs[:count]
 +            if getattr(self, "verify_graph_enabled", False):
 +                self.verify_active = True
@@ -206,29 +217,29 @@
 +                self.raw_write_locs = self.graph_verify_locs[: count * self.verify_width]
 +            else:
 +                self.raw_write_locs = self.batch_write_locs[:count]
-@@ -487,0 +605 @@
+@@ -487,0 +616 @@
 +            self.verify_active = False
-@@ -554,0 +673,4 @@
+@@ -554,0 +684,4 @@
 +        if getattr(self, "verify_graph_enabled", False):
 +            tensors["verify_raw_write_locs"] = self.graph_verify_locs
 +            tensors["verify_compact"] = self.verify_compact
 +            tensors["verify_table"] = self.verify_table
-@@ -565,0 +688,5 @@
+@@ -565,0 +699,5 @@
 +        verify_graph = getattr(self, "verify_graph_enabled", False)
 +        valid_mode = (
 +            batch.forward_mode.is_target_verify()
 +            if verify_graph else batch.forward_mode.is_decode()
 +        )
-@@ -570 +697 @@
+@@ -570 +708 @@
 -            or not batch.forward_mode.is_decode()
 +            or not valid_mode
-@@ -574 +701 @@
+@@ -574 +712 @@
 -            raise RuntimeError("QSA graph replay requires exact unpadded decode rows")
 +            raise RuntimeError("QSA graph replay requires exact unpadded rows")
-@@ -575,0 +703,2 @@
+@@ -575,0 +714,2 @@
 +        if verify_graph:
 +            return
-@@ -601 +730,6 @@
+@@ -601 +741,6 @@
 -        for stream in (producer, self.copy_stream):
 +        streams = [producer, self.copy_stream]
 +        if getattr(self, "verify_graph_enabled", False):
@@ -236,13 +247,14 @@
 +            if replay_stream not in streams:
 +                streams.append(replay_stream)
 +        for stream in streams:
-@@ -634,0 +769,3 @@
+@@ -634,0 +780,4 @@
 +            if getattr(self, "verify_graph_enabled", False):
 +                self.verify_active = self.verify_graph_replayed = False
++                self.pending_verify_host_commit = None
 +                self.raw_write_locs = None
-@@ -639,0 +777 @@
+@@ -639,0 +789 @@
 +        verify_graph = getattr(self, "verify_graph_enabled", False)
-@@ -653,0 +792,15 @@
+@@ -653,0 +804,15 @@
 +            if verify_graph:
 +                self.verify_graph_replayed = True
 +                self.record(
@@ -258,20 +270,20 @@
 +                    rows=[{"rid": lease.rid} for lease, _ in saved],
 +                )
 +                return
-@@ -679 +832 @@
+@@ -679 +844 @@
 -                        layer_state["writeback_bytes"] += 2048
 +                        layer_state["writeback_bytes"] += self.ITEM
-@@ -692 +845 @@
+@@ -692 +857 @@
 -                            "bytes": 2048,
 +                            "bytes": self.ITEM,
-@@ -715 +868 @@
+@@ -715 +880 @@
 -                writeback_bytes=len(closing) * len(self.layer_ids) * 2048,
 +                writeback_bytes=len(closing) * len(self.layer_ids) * self.ITEM,
-@@ -723 +876,2 @@
+@@ -723 +888,2 @@
 -            self.graph_batch = None
 +            if not verify_graph:
 +                self.graph_batch = None
-@@ -822,6 +976,4 @@
+@@ -822,6 +988,4 @@
 -        if self.observe == "light" and event in (
 -            "prefill_chunk",
 -            "decode_batch",
@@ -282,7 +294,7 @@
 +            event in (
 +                "prefill_chunk", "decode_batch", "graph_replay", "graph_copy_wait", "graph_copy_submit"
 +            ) or (getattr(self, "verify_graph_enabled", False) and event.startswith("verify_"))
-@@ -838,0 +991,7 @@
+@@ -838,0 +1003,7 @@
 +            if lease is not None:
 +                row.update(
 +                    req_pool_idx=lease.req_pool_idx,
@@ -290,31 +302,31 @@
 +                    rid=lease.rid,
 +                    lease_slot=lease.slot,
 +                )
-@@ -929,0 +1089,2 @@
+@@ -929,0 +1101,2 @@
 +        if getattr(self, "verify_graph_enabled", False):
 +            self.verify_cache.reset(lease.slot)
-@@ -954 +1115,2 @@
+@@ -954 +1127,2 @@
 -        size += delta * len(self.layer_ids) * 2 * 256
 +        geometry = self._geometry()
 +        size += delta * len(self.layer_ids) * geometry.token_bytes
-@@ -1045,0 +1208 @@
+@@ -1045,0 +1220 @@
 +        from sglang_qsa_hisparse.hisparse.image_request import identity_for
-@@ -1048,0 +1212 @@
+@@ -1048,0 +1224 @@
 +            image_key,
-@@ -1062 +1226,4 @@
+@@ -1062 +1238,4 @@
 -        previous = self.prefix_cache.acquire(namespace, tokens, count=False)
 +        identity = identity_for(req)
 +        previous = self.prefix_cache.acquire(
 +            namespace, tokens, count=False, identity=identity
 +        )
-@@ -1077 +1244,5 @@
+@@ -1077 +1256,5 @@
 -                        namespace, tokens, state.prefix_basis_length, count=False
 +                        namespace,
 +                        tokens,
 +                        state.prefix_basis_length,
 +                        count=False,
 +                        identity=identity,
-@@ -1109 +1280,8 @@
+@@ -1109 +1292,8 @@
 -                    (len(self.layer_ids), 2, stop - offset, 1, 256), dtype=torch.uint8
 +                    (
 +                        len(self.layer_ids),
@@ -324,7 +336,7 @@
 +                        self.geometry.head_dim,
 +                    ),
 +                    dtype=torch.uint8,
-@@ -1131 +1309,7 @@
+@@ -1131 +1321,7 @@
 -                namespace, tokens, tuple(segments), pending, rope, mamba
 +                namespace,
 +                tokens,
@@ -333,7 +345,7 @@
 +                rope,
 +                mamba,
 +                image_key(identity, length),
-@@ -1222 +1406,7 @@
+@@ -1222 +1418,7 @@
 -                != (len(self.layer_ids), 2, segment.stop - segment.start, 1, 256)
 +                != (
 +                    len(self.layer_ids),
@@ -342,10 +354,10 @@
 +                    self.geometry.head_num,
 +                    self.geometry.head_dim,
 +                )
-@@ -1274,0 +1465,2 @@
+@@ -1274,0 +1477,2 @@
 +        if getattr(self, "verify_active", False):
 +            raise RuntimeError("QSA P2 target verification is still awaiting acceptance")
-@@ -1279,2 +1471,14 @@
+@@ -1279,2 +1483,14 @@
 -        if not decode and not batch.forward_mode.is_extend():
 -            raise RuntimeError("QSA P2 supports plain extend/decode only")
 +        verify = getattr(self, "verify_width", 0) and batch.forward_mode.is_target_verify()
@@ -362,35 +374,35 @@
 +                req_indices_cpu = batch.req_pool_indices.cpu()
 +            if seq_lens_cpu is None:
 +                seq_lens_cpu = batch.seq_lens.cpu()
-@@ -1283,3 +1487,3 @@
+@@ -1283,3 +1499,3 @@
 -            or (not decode and batch.batch_size != 1)
 -            or batch.req_pool_indices_cpu is None
 -            or batch.seq_lens_cpu is None
 +            or (not staged and batch.batch_size != 1)
 +            or req_indices_cpu is None
 +            or seq_lens_cpu is None
-@@ -1290,2 +1494,2 @@
+@@ -1290,2 +1506,2 @@
 -        req_indices = batch.req_pool_indices_cpu.tolist()
 -        seq_lens = batch.seq_lens_cpu.tolist()
 +        req_indices = req_indices_cpu.tolist()
 +        seq_lens = seq_lens_cpu.tolist()
-@@ -1308 +1512 @@
+@@ -1308 +1524 @@
 -                if decode:
 +                if staged:
-@@ -1312 +1516 @@
+@@ -1312 +1528 @@
 -            self.slots.require(state.lease, "decode" if decode else "prefill")
 +            self.slots.require(state.lease, "decode" if staged else "prefill")
-@@ -1316 +1520,4 @@
+@@ -1316 +1532,4 @@
 -                or state.graph_identity != self.native_lease_snapshot(state)
 +                or (
 +                    (not verify or self.strict)
 +                    and state.graph_identity != self.native_lease_snapshot(state)
 +                )
-@@ -1334,0 +1542,3 @@
+@@ -1334,0 +1554,3 @@
 +        if verify:
 +            self._begin_verify(batch, seq_lens, graph=graph)
 +            return
-@@ -1405,0 +1616,117 @@
+@@ -1405,0 +1628,154 @@
 +    def _begin_verify(self, batch, seq_lens, *, graph=False):
 +        width = self.verify_width
 +        if batch.out_cache_loc.numel() != len(self.batch_requests) * width:
@@ -442,17 +454,46 @@
 +        if graph and not self.verify_graph_replayed:
 +            raise RuntimeError("QSA P2 cannot commit before target graph replay")
 +        width = self.verify_width
-+        rows = accept_indices.tolist()
-+        if len(rows) != len(self.batch_requests):
-+            raise RuntimeError("QSA P2 verify result has a different row count")
-+
-+        keep = []
-+        for i, (row, req, state) in enumerate(zip(rows, batch.reqs, self.batch_requests)):
++        if accept_indices.shape != (len(self.batch_requests), width):
++            raise RuntimeError("QSA P2 verify result does not match the scheduled chain shape")
++        for req, state in zip(batch.reqs, self.batch_requests):
 +            if self._request(req.kv.req_pool_idx, req.rid) is not state:
 +                raise RuntimeError("QSA P2 acceptance belongs to a different lease")
++
++        if graph and getattr(self, "defer_verify_host_commit", False):
++            self._submit_verify_host_commit(accept_indices)
++            self._commit_verify_graph(accept_indices)
++        else:
++            keep = self._verify_prefix_lengths(accept_indices.tolist())
++            if graph:
++                self._commit_verify_graph(accept_indices)
++            for state, count in zip(self.batch_requests, keep):
++                if graph:
++                    state.seq_len += count
++                else:
++                    scratch = self.slots.verify_slice(state.lease)
++                    for j in range(count):
++                        state.seq_len += 1
++                        destination = self.slots.ring_write_location(state.lease, state.seq_len)
++                        for li, (keys, values) in enumerate(zip(self.full.k_buffer, self.full.v_buffer)):
++                            keys[destination].copy_(keys[scratch.start + j])
++                            values[destination].copy_(values[scratch.start + j])
++                            if state.seq_len % 4 == 0:
++                                state._write_back_group(li)
++                self._publish_verify_progress(state, count)
++        self.verify_active = False
++        self.raw_write_locs = None
++        if graph:
++            if not getattr(self, "defer_verify_host_commit", False):
++                self.graph_batch = None
++            self.verify_graph_replayed = False
++
++    def _verify_prefix_lengths(self, rows):
++        width = self.verify_width
++        keep = []
++        for i, row in enumerate(rows):
 +            count = sum(index >= 0 for index in row)
-+            # Top-1 EAGLE keeps a prefix of the chain. Its first input is
-+            # already the target's token; only the second can be rejected.
++            # Top-1 EAGLE keeps a prefix beginning with the target token.
 +            if (
 +                not 1 <= count <= width
 +                or row[:count] != list(range(i * width, i * width + count))
@@ -460,33 +501,41 @@
 +            ):
 +                raise RuntimeError(f"QSA P2 expected an accepted draft prefix, got {row}")
 +            keep.append(count)
++        return keep
 +
-+        if graph:
-+            self._commit_verify_graph(accept_indices)
-+        for state, count in zip(self.batch_requests, keep):
-+            if graph:
-+                state.seq_len += count
-+            else:
-+                scratch = self.slots.verify_slice(state.lease)
-+                for j in range(count):
-+                    state.seq_len += 1
-+                    destination = self.slots.ring_write_location(state.lease, state.seq_len)
-+                    for li, (keys, values) in enumerate(zip(self.full.k_buffer, self.full.v_buffer)):
-+                        keys[destination].copy_(keys[scratch.start + j])
-+                        values[destination].copy_(values[scratch.start + j])
-+                        if state.seq_len % 4 == 0:
-+                            state._write_back_group(li)
-+            state.decode_steps += 1
-+            state.compressed_len.fill_(state.seq_len // 4)
-+            self.record(
-+                "verify_commit", state.lease,
-+                accepted_drafts=count - 1, committed_length=state.seq_len,
++    def _publish_verify_progress(self, state, count):
++        state.decode_steps += 1
++        state.compressed_len.fill_(state.seq_len // 4)
++        self.record(
++            "verify_commit", state.lease,
++            accepted_drafts=count - 1, committed_length=state.seq_len,
++        )
++
++    def _submit_verify_host_commit(self, accept_indices):
++        if self.pending_verify_host_commit is not None:
++            raise RuntimeError("Previous QSA P2 acceptance still owns its host staging buffer")
++        if self.verify_host_indices is None:
++            self.verify_host_indices = torch.empty(
++                (self.max_requests, self.verify_width),
++                dtype=accept_indices.dtype, device="cpu", pin_memory=True,
 +            )
-+        self.verify_active = False
-+        self.raw_write_locs = None
-+        if graph:
-+            self.graph_batch = None
-+            self.verify_graph_replayed = False
++        host_rows = self.verify_host_indices[:len(self.batch_requests)]
++        host_rows.copy_(accept_indices, non_blocking=True)
++        self.verify_host_ready.record(torch.cuda.current_stream(self.device))
++        self.pending_verify_host_commit = tuple(self.batch_requests)
++
++    def finish_verify_host_commit(self):
++        states = self.pending_verify_host_commit
++        if states is None:
++            return
++        self.verify_host_ready.synchronize()
++        self.pending_verify_host_commit = None
++        for state, count in zip(
++            states, self._verify_prefix_lengths(self.verify_host_indices[:len(states)].tolist())
++        ):
++            state.seq_len += count
++            self._publish_verify_progress(state, count)
++        self.graph_batch = None
 +
 +    def _commit_verify_graph(self, accept_indices):
 +        miss_bytes = self.verify_cache.miss_bytes
@@ -508,7 +557,7 @@
 +        for state in self.batch_requests:
 +            state.verify_done = done
 +
-@@ -1423,0 +1751,9 @@
+@@ -1423,0 +1800,9 @@
 +
 +    def prefill_staging_prefix(self, seq_len):
 +        """Return the sole prefill lease's contiguous raw K/V range."""
@@ -518,7 +567,7 @@
 +        if state.seq_len != seq_len:
 +            raise RuntimeError("QSA staging prefix does not match the prefill batch")
 +        return self.slots.staging_slice(state.lease, 0, seq_len)
-@@ -1465,2 +1801,16 @@
+@@ -1465,2 +1850,16 @@
 -                        not torch.equal(dst[:, :1024].reshape(-1, 1, 256), kb.cpu())
 -                        or not torch.equal(dst[:, 1024:].reshape(-1, 1, 256), vb.cpu())
 +                        not torch.equal(
@@ -537,32 +586,32 @@
 +                            ),
 +                            vb.cpu(),
 +                        )
-@@ -1489 +1839 @@
+@@ -1489 +1888 @@
 -                    d2h_bytes=blocks * 2048,
 +                    d2h_bytes=blocks * self.ITEM,
-@@ -1511,0 +1862,2 @@
+@@ -1511,0 +1911,2 @@
 +        if getattr(self, "verify_active", False):
 +            return  # Proposals close no committed group until EAGLE samples.
-@@ -1536,0 +1889,4 @@
+@@ -1536,0 +1938,4 @@
 +        if getattr(self, "verify_active", False):
 +            if graph:
 +                return self._selected_verify_graph(layer, raw_indices)
 +            return self._selected_verify(layer, raw_indices)
-@@ -1572 +1928 @@
+@@ -1572 +1977 @@
 -                self.host_slabs.view(-1, 2048),
 +                self.host_slabs.view(-1, self.ITEM),
-@@ -1578 +1934 @@
+@@ -1578 +1983 @@
 -                2048,
 +                self.ITEM,
-@@ -1604 +1960 @@
+@@ -1604 +2009 @@
 -                self.gathered.view(-1, 256),
 +                self.gathered.view(-1, self.geometry.head_dim),
-@@ -1606,2 +1962,2 @@
+@@ -1606,2 +2011,2 @@
 -                self.indices[: count * 4096],
 -                out=self.unpacked[:count].view(-1, 256),
 +                self.indices[: count * self.geometry.index_width],
 +                out=self.unpacked[:count].view(-1, self.geometry.head_dim),
-@@ -1647,0 +2004,11 @@
+@@ -1647,0 +2053,11 @@
 +            if self.refetch_stats:
 +                # Each actual hot-cache miss fetches one packed C4 record.
 +                for state, misses in zip(
@@ -574,7 +623,7 @@
 +                        layer=layer.layer_id,
 +                        h2d_bytes=misses * self.ITEM,
 +                    )
-@@ -1652,0 +2020,61 @@
+@@ -1652,0 +2069,61 @@
 +        )
 +
 +    def _selected_verify_graph(self, layer, raw_indices):
@@ -636,7 +685,7 @@
 +            self.verify_compact[1].view(self.pool.dtype),
 +            self.verify_table[:rows],
 +            self.verify_rows[:rows],
-@@ -1684,0 +2113,2 @@
+@@ -1684,0 +2162,2 @@
 +        if getattr(state, "verify_done", None) is not None:
 +            events.append(state.verify_done)
 --- fork/config.py
@@ -687,9 +736,9 @@
 +        args.speculative_num_steps,
 +        args.speculative_num_draft_tokens,
 +    )
-+    if recipe != ("EAGLE", 1, 1, 2):
-+        raise ValueError("QSA P2 speculative decode requires EAGLE with one top-1 draft step")
-+    return 2
++    if recipe not in (("EAGLE", 1, 1, 2), ("EAGLE", 1, 2, 3)):
++        raise ValueError("QSA P2 speculative decode requires EAGLE with 1 or 2 top-1 draft steps")
++    return args.speculative_num_draft_tokens
 +
 +
 +def validate_configuration(

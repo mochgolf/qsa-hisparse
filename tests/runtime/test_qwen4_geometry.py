@@ -121,13 +121,14 @@ def test_qwen4_tp1_tp2_layout_packs_all_local_heads(monkeypatch):
         )
 
 
-def test_qwen4_p2_eagle_verify_graph_accepts_exact_decode_buckets(monkeypatch):
+@pytest.mark.parametrize("steps", [1, 2])
+def test_qwen4_p2_eagle_verify_graph_accepts_exact_decode_buckets(monkeypatch, steps):
     monkeypatch.setenv("SGLANG_QSA_HISPARSE_PREFIX_CACHE_MB", "0")
     args = _args(2)
     args.speculative_algorithm = "EAGLE"
     args.speculative_eagle_topk = 1
-    args.speculative_num_steps = 1
-    args.speculative_num_draft_tokens = 2
+    args.speculative_num_steps = steps
+    args.speculative_num_draft_tokens = steps + 1
     args.cuda_graph_backend_decode = "full"
     args.cuda_graph_bs_decode = [1, 2]
     args.cuda_graph_max_bs_decode = 2

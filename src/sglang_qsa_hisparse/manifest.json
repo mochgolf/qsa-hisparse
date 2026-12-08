@@ -111,6 +111,46 @@
       ],
       "attach": []
     },
+    "D03": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.init_lm_head",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "D04": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D05": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D06": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.forward_batch_generation",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
@@ -549,6 +589,46 @@
         {
           "target": "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._try_fused_kv_attention",
           "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "Q14": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "Q15": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.metadata.build_group_ring_slots",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "Q16": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.graph_metadata.launch_graph_metadata",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "Q17": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata",
+          "hook_type": "after"
         }
       ],
       "attach": []

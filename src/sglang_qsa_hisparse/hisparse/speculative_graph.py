@@ -1,8 +1,8 @@
-"""CUDA-graph-safe packed-C4 resolve for two-row QSA target verification.
+"""CUDA-graph-safe packed-C4 resolve for QSA target verification.
 
 This is a standalone adapter for the plugin's host layout. One pinned record
-contains four K rows followed by four V rows. A request's two verification
-queries resolve their old complete C4 blocks as one unique set into a persistent
+contains four K rows followed by four V rows. A request's verification queries
+resolve their old complete C4 blocks as one unique set into a persistent
 per-lease hot cache; the compact output then reads the current partial C4 from
 the committed ring and proposals from their separate, uncommitted rows.
 
@@ -20,13 +20,9 @@ import triton.language as tl
 
 
 _C4 = 4
-_QUERY_ROWS = 2
 _TOPK_COLUMNS = 2051
 _BLOCK_TOPK = 512
 _EXTRA_COLUMNS = _TOPK_COLUMNS - _BLOCK_TOPK * _C4
-_BLOCK_U = triton.next_power_of_2(
-    _QUERY_ROWS * (_BLOCK_TOPK + _EXTRA_COLUMNS)
-)
 _HOT_BLOCKS = 2048
 _LRU_TILE = 1024
 _COPY_RECORDS = 4
@@ -61,7 +57,6 @@ def _resolve_verify_kernel(
     BLOCK_U: tl.constexpr,
     KB: tl.constexpr,
     Q: tl.constexpr,
-    W: tl.constexpr,
     CR: tl.constexpr,
     XT: tl.constexpr,
     BH: tl.constexpr,
@@ -132,7 +127,7 @@ def _resolve_verify_kernel(
     tl.debug_barrier()
 
     # LRU is least-to-most recent and double buffered. Hits move to the tail;
-    # misses evict the least-recent slots not read by this two-row union.
+    # misses evict the least-recent slots outside the current union.
     parity = tl.load(LRUPar + lease)
     # LRU points at [2, num_leases, HOT].
     current_lru = LRU + (parity * NR + lease) * HOT
@@ -305,7 +300,7 @@ def _compact_verify_kernel(
         + word[None, :]
     )
     ring_row = RING_START + lease * 5 + 1 + pos % CR
-    proposal_row = PROPOSAL_START + lease * 2 + pos - committed
+    proposal_row = PROPOSAL_START + lease * Q + pos - committed
     ring_k_word = ring_row[:, None] * ROW_WORDS + word[None, :]
     proposal_k_word = proposal_row[:, None] * ROW_WORDS + word[None, :]
     value_mask = mapped[:, None] & word_ok[None, :]
@@ -354,7 +349,7 @@ def _compact_verify_kernel(
 
 
 class PackedVerifyCache:
-    """Per-lease packed-C4 hot cache for graph-able two-row target verify.
+    """Per-lease packed-C4 hot cache for graph-able target verify.
 
     Args:
         host_slabs: pinned CPU ``uint8`` slab shaped
@@ -363,11 +358,12 @@ class PackedVerifyCache:
         device: device for cache state and compact output, normally CUDA.
         heads: local KV-head count in each raw token row.
         head_dim: per-head dimension. The row byte count must be 8-byte aligned.
+        verify_width: fixed number of target query rows per request.
         refetch_stats: allocate ``miss_bytes[layer, lease]`` device counters.
 
     ``gather`` takes one committed length and physical lease slot per request.
-    Its ``raw_indices`` has two contiguous 2051-column query rows per request;
-    the query lengths are ``committed+1`` and ``committed+2``. It mutates and
+    Its ``raw_indices`` has ``verify_width`` contiguous 2051-column query rows per
+    request, with lengths starting at ``committed+1``. It mutates and
     returns ``(compact_uint8, table)``. For each selected valid position, the
     compact record is at ``row*2052 + 1 + column`` and the position table maps
     that absolute token position to the compact row.
@@ -380,6 +376,7 @@ class PackedVerifyCache:
         *,
         heads: int,
         head_dim: int,
+        verify_width: int = 2,
         refetch_stats: bool = False,
     ):
         if (
@@ -412,7 +409,11 @@ class PackedVerifyCache:
         self.hot_blocks = _HOT_BLOCKS
         self.row_words = self.row_bytes // 8
         self.item_words = self.item_bytes // 8
-        self.block_u = _BLOCK_U
+        self.verify_width = verify_width
+        max_selected = verify_width * (_BLOCK_TOPK + _EXTRA_COLUMNS)
+        if verify_width not in (2, 3) or max_selected > self.hot_blocks:
+            raise ValueError("verify query union must fit the per-lease hot cache")
+        self.block_u = triton.next_power_of_2(max_selected)
         dev = self.device
         i32 = dict(dtype=torch.int32, device=dev)
 
@@ -484,12 +485,12 @@ class PackedVerifyCache:
         compact_uint8: torch.Tensor,
         table: torch.Tensor,
     ):
-        """Resolve a fixed two-query verify batch without host synchronization.
+        """Resolve a fixed-width verify batch without host synchronization.
 
         ``slots`` and ``lengths`` have one entry per request; ``real`` is a
         device scalar containing the number of real requests in a possibly
         padded graph batch. ``ring_start`` and ``proposal_start`` are raw-pool
-        row offsets. Each lease reserves five ring rows and two proposal rows.
+        row offsets. Each lease reserves five ring rows and verify_width proposal rows.
 
         The first 2048 raw columns must be expanded C4 selections (four ordered
         tokens per C4 record); the final three columns are individual pending
@@ -499,11 +500,11 @@ class PackedVerifyCache:
         if not 0 <= layer_idx < self.num_layers:
             raise ValueError("layer_idx is out of range")
         if raw_indices.ndim != 2 or raw_indices.shape[1] != _TOPK_COLUMNS:
-            raise ValueError("raw_indices must have shape [2*batch, 2051]")
+            raise ValueError("raw_indices must have 2051 columns per query")
         rows = raw_indices.shape[0]
-        if rows % _QUERY_ROWS or rows // _QUERY_ROWS > self.num_leases:
-            raise ValueError("raw_indices must contain two rows per bounded lease")
-        requests = rows // _QUERY_ROWS
+        requests, remainder = divmod(rows, self.verify_width)
+        if remainder or not 1 <= requests <= self.num_leases:
+            raise ValueError("raw_indices must contain verify_width rows per bounded lease")
         if slots.shape != (requests,) or lengths.shape != (requests,):
             raise ValueError("slots and lengths must have one value per request")
         if real.numel() != 1:
@@ -588,8 +589,7 @@ class PackedVerifyCache:
             NR=self.num_leases,
             BLOCK_U=self.block_u,
             KB=_BLOCK_TOPK,
-            Q=_QUERY_ROWS,
-            W=_TOPK_COLUMNS,
+            Q=self.verify_width,
             CR=_C4,
             XT=_EXTRA_COLUMNS,
             BH=_LRU_TILE,
@@ -645,7 +645,7 @@ class PackedVerifyCache:
             proposal_start,
             self.num_blocks,
             self.hot_blocks,
-            _QUERY_ROWS,
+            self.verify_width,
             _C4,
             _TOPK_COLUMNS,
             self.capacity,

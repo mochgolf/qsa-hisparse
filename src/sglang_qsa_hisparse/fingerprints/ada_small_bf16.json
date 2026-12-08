@@ -1,0 +1,29 @@
+{
+  "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply": {
+    "def_line": 608,
+    "file": "sglang/srt/layers/quantization/unquant.py",
+    "first_line": 608,
+    "kind": "function",
+    "module_sha256": "994f485a8c54e3d37f9bc3a9001b8d6c7b5c1a4e7473357669d7d10423920177",
+    "qualname": "UnquantizedLinearMethod.apply",
+    "sha256": "ec5645abbd546d5a10b2d19f07f65750ac5f05e0944c9dfb788d2e59c60713f5"
+  },
+  "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward": {
+    "def_line": 2070,
+    "file": "sglang/srt/models/qwen4_exp.py",
+    "first_line": 2070,
+    "kind": "function",
+    "module_sha256": "583dc9ee8fcd5e3fe9e73a4d7ece0bf7be78046f3c42df4b6324ab4400a96bd1",
+    "qualname": "Qwen4ExpModel.forward",
+    "sha256": "0b832286e93e2ab308a9fac28983c6b3955fc99915b60dac91bd3defa8b6d187"
+  },
+  "sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward": {
+    "def_line": 192,
+    "file": "sglang/srt/models/qwen4_exp_mtp.py",
+    "first_line": 191,
+    "kind": "function",
+    "module_sha256": "f3978dcf93a5758c48060328d39af5de4cd34c28fecfb3856c9ac5b96fe94d6d",
+    "qualname": "Qwen4ExpForCausalLMMTP.forward",
+    "sha256": "ba426d230095cc47ea91b11e35cbd40b05e960f1d16d308c3e20b5571db227bc"
+  }
+}

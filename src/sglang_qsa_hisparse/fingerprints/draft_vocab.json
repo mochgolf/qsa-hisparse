@@ -1,0 +1,11 @@
+{
+  "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.init_lm_head": {
+    "def_line": 342,
+    "file": "sglang/srt/speculative/eagle_worker_v2.py",
+    "first_line": 342,
+    "kind": "function",
+    "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
+    "qualname": "EagleDraftWorker.init_lm_head",
+    "sha256": "581ab5c42728a248fadcae12161bbdeebed45217711a563220d33fb33c694f3d"
+  }
+}

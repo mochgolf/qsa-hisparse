@@ -63,6 +63,27 @@ COPIES = [
             ),
             ("    is_gated: bool = True,\n", "    is_gated: bool = True,\n    no_combine: bool = False,\n"),
             ("    output = zero_copy_context.get_moe_output(hidden_states)", "    if no_combine:\n        return intermediate_cache3\n\n    output = zero_copy_context.get_moe_output(hidden_states)"),
+            (
+                "",
+                '    elif (\n'
+                '        os.environ.get("SGLANG_QSA_STABLE_MARLIN_PLACEMENT") == "1"\n'
+                '        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"\n'
+                '        and expert_map is None\n'
+                '        and hidden_states.is_cuda\n'
+                '        and hidden_states.dtype == torch.bfloat16\n'
+                '        and w1_scale.dtype == w2_scale.dtype == torch.bfloat16\n'
+                '        and num_bits == 4\n'
+                '        and w1.shape[0] == 256\n'
+                '        and hidden_states.shape[0] > 32\n'
+                '    ):\n'
+                '        from sglang_qsa_hisparse.kernels.marlin_prefill_align import (\n'
+                '            moe_align_prefill_routes,\n'
+                '        )\n'
+                '\n'
+                '        # Keep the fast split-K GEMM. Fix the route order that determines its\n'
+                '        # split-K grouping for large prefill batches.\n'
+                '        moe_align_block_size = moe_align_prefill_routes\n',
+            ),
         ],
     ),
     (

@@ -13,6 +13,7 @@ keeps the undecorated Python function.
 """
 
 import importlib
+import os
 from typing import Optional
 
 import torch
@@ -127,6 +128,24 @@ def fused_marlin_moe(
         # Atomic row placement changes which tokens share split-K stripes,
         # even when the GEMM's own global reduction is lock ordered.
         moe_align_block_size = moe_align_block_size_stable
+    elif (
+        os.environ.get("SGLANG_QSA_STABLE_MARLIN_PLACEMENT") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and expert_map is None
+        and hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and w1_scale.dtype == w2_scale.dtype == torch.bfloat16
+        and num_bits == 4
+        and w1.shape[0] == 256
+        and hidden_states.shape[0] > 32
+    ):
+        from sglang_qsa_hisparse.kernels.marlin_prefill_align import (
+            moe_align_prefill_routes,
+        )
+
+        # Keep the fast split-K GEMM. Fix the route order that determines its
+        # split-K grouping for large prefill batches.
+        moe_align_block_size = moe_align_prefill_routes
 
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert hidden_states.shape[1] == w1.shape[1] * 16, "Hidden size mismatch w1"
