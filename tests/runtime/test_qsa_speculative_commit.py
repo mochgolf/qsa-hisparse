@@ -1,5 +1,6 @@
-"""Check that only the accepted prefix can change the committed C4 storage."""
+"""Check scheduling and storage for the committed C4 prefix."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,46 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 from sglang_qsa_hisparse.hisparse.runtime import QSAHiSparseRuntime
 from sglang_qsa_hisparse.hisparse.slots import QSAHiSparseSlots
+from sglang_qsa_hisparse.patches.hisparse.deferred_verify_commit import (
+    _commit_accepted_after_scheduler_copy,
+    _finish_qsa_verify,
+)
+
+
+@pytest.mark.parametrize("new_lengths", [False, True])
+def test_commit_wait_can_follow_the_non_overlap_scheduler_copy(new_lengths):
+    steps = []
+    adapter = SimpleNamespace(
+        graph_replay_scope=nullcontext,
+        defer_verify_host_commit=True,
+        finish_verify_at_scheduler=True,
+        pending_verify_host_commit=None,
+    )
+    coordinator = SimpleNamespace(adapter=adapter, uses_qsa_hisparse_leases=True)
+    batch = SimpleNamespace(
+        hisparse_coordinator=coordinator, forward_mode=ForwardMode.DECODE,
+        seq_lens=torch.tensor([127748]), seq_lens_cpu=torch.tensor([127748]),
+    )
+
+    def finish():
+        if adapter.pending_verify_host_commit:
+            steps.append("finish")
+            adapter.pending_verify_host_commit = None
+
+    def forward(worker, batch):
+        steps.append("forward")
+        adapter.pending_verify_host_commit = (object(),)
+        seq_lens = batch.seq_lens + 2 if new_lengths else batch.seq_lens
+        return SimpleNamespace(new_seq_lens=seq_lens)
+
+    adapter.finish_verify_host_commit = finish
+    result = _finish_qsa_verify(forward, None, batch)
+    assert bool(adapter.pending_verify_host_commit) is new_lengths
+    steps.append("scheduler")
+    _commit_accepted_after_scheduler_copy(None, SimpleNamespace(hisparse_coordinator=coordinator), batch, result)
+    expected = ["forward", "scheduler", "finish"] if new_lengths else ["forward", "finish", "scheduler"]
+    assert steps == expected
+    assert adapter.pending_verify_host_commit is None
 
 
 @pytest.mark.parametrize(

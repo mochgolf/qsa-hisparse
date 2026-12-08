@@ -147,6 +147,11 @@ class QSAHiSparseRuntime:
             self.verify_graph_enabled and not self.strict
             and os.environ.get("SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT") == "1"
         )
+        self.finish_verify_at_scheduler = (
+            self.defer_verify_host_commit
+            and self.geometry.tp_size == 1
+            and os.environ.get("SGLANG_QSA_TP1_VERIFY_SCHEDULER_COMMIT") == "1"
+        )
         self.pending_verify_host_commit = None
         self.verify_host_indices = None
         self.verify_host_ready = (

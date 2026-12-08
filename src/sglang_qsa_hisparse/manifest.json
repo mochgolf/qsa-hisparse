@@ -151,6 +151,36 @@
       ],
       "attach": []
     },
+    "D07": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.managers.scheduler.Scheduler.update_cache_from_scheduler",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "D08": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D09": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
