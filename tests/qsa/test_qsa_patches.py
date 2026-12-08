@@ -246,6 +246,48 @@ def test_fast_topk_builds_the_overflow_fixed_kernel_only_for_the_target_model(
     )
 
 
+@pytest.mark.parametrize(
+    ("mode", "tp_size", "target", "scoped_result"),
+    [
+        ("p2-offload", 1, True, "stable"),
+        ("p2-offload", 2, True, "original"),
+        ("p2-offload", 1, False, "original"),
+        ("p2-resident", 1, True, "original"),
+    ],
+)
+def test_stable_topk_is_limited_to_tp1_p2_prefill(
+    monkeypatch, target_model, mode, tp_size, target, scoped_result
+):
+    from sglang_qsa_hisparse.patches.model_compat import qsa_attention
+
+    monkeypatch.setenv("SGLANG_QSA_HISPARSE_V3", mode)
+    monkeypatch.setattr(qsa_attention, "get_parallel", lambda: SimpleNamespace(tp_size=tp_size))
+    monkeypatch.setattr(qsa_attention, "is_batch_invariant_mode_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    target_model(target)
+
+    starts = torch.tensor([3], dtype=torch.int32)
+    ends = torch.tensor([603], dtype=torch.int32)
+    logits = torch.zeros((1, 640))
+
+    def stable(scores, lengths, row_starts):
+        assert scores is logits and lengths.tolist() == [600] and row_starts is starts
+        return "stable"
+
+    def select():
+        return qsa_attention._qsa_fast_topk(
+            lambda *_: "original", logits, starts, ends, 512, deterministic=False
+        )
+
+    monkeypatch.setattr(qsa_attention, "stable_prefill_topk_512", stable)
+    q = SimpleNamespace(is_cuda=True, device="cuda:0")
+    indexer = SimpleNamespace(block_topk=512)
+    assert qsa_attention._stable_tp1_p2_prefill_topk(
+        lambda *_: select(), indexer, q
+    ) == scoped_result
+    assert select() == "original"
+
+
 class _Fp8MhaPool(TypedPoolDouble):
     is_quantized_kv_cache = False
     dtype = FP8

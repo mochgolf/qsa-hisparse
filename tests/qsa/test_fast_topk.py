@@ -202,6 +202,24 @@ def test_fast_topk_unsupported_k():
         fast_topk(score, lengths, 1024)
 
 
+def test_stable_prefill_topk_keeps_logical_order_and_resolves_cutoff_ties():
+    from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
+    from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
+
+    score, lengths, starts = _overflow_fixture(512, 1.0)
+    start = int(starts[3])
+    length = int(lengths[3])
+    # The cutoff now falls inside a large tied group with higher scores
+    # interleaved. Keep the other rows for the unique-cutoff and padding cases.
+    row = score[3, start : start + length]
+    row.fill_(1.0)
+    row[::41] = 2.0
+
+    expected = _qsa_stable_topk(score, starts, lengths, 512)
+    for _ in range(4):
+        assert torch.equal(stable_prefill_topk_512(score, lengths, starts), expected)
+
+
 if __name__ == "__main__":
     import sys
 

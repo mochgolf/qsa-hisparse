@@ -813,6 +813,16 @@
       ],
       "attach": []
     },
+    "T06": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "U02": {
       "feature": "model_compat",
       "patches": [],

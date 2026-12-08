@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import os
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
@@ -63,13 +64,14 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     logger,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels import fast_topk as _plugin_fast_topk
 from sglang_qsa_hisparse.kernels import qsa_sparse_attn as _plugin_sparse_attn
+from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
 from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     is_fp8_kv_dtype,
     qsa_sparse_attention,
@@ -1274,6 +1276,8 @@ def _no_fused_kv_with_fp8_descales(original, self, q, k, v, layer, forward_batch
 
 # T02: deterministic stable top-k ---------------------------------------------
 
+_stable_prefill_selection = ContextVar("qsa_stable_prefill_selection", default=False)
+
 
 def _deterministic_inference() -> bool:
     # The fork's expression at every qsa_fast_topk call site (T02, T03).
@@ -1299,21 +1303,64 @@ def _deterministic_inference() -> bool:
         "model_compat: deterministic inference selects with the stable top-k "
         "(T01). around: accepts the fork's deterministic argument; when omitted "
         "it is computed with the fork's expression, which is exactly what each "
-        "fork caller passes (topk_transform, select_prefill_tokens, T03). False "
-        "delegates to the original. Fallback: replace topk_transform (24) and "
-        "select_prefill_tokens (61). " + _FUNCTION_SCOPE
-        + " The predicate is consulted only when deterministic is true."
+        "fork caller passes (topk_transform, select_prefill_tokens, T03). "
+        "T06 scopes a separate stable selector to TP1 P2 prefill without "
+        "enabling deterministic inference. " + _FUNCTION_SCOPE
     ),
 )
 def _qsa_fast_topk(original, logits, row_starts, row_ends, topk, deterministic=None):
     if deterministic is None:
         deterministic = _deterministic_inference()
+    if (
+        not deterministic
+        and _stable_prefill_selection.get()
+        and topk == 512
+        and not is_batch_invariant_mode_enabled()
+    ):
+        starts = row_starts.to(device=logits.device, dtype=torch.int32)
+        lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
+        return stable_prefill_topk_512(logits, lengths, starts)
     if not deterministic or not scope.target_model_active():
         return original(logits, row_starts, row_ends, topk)
     # Reference qsa/kernel.py:87-90.
     lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
     starts = row_starts.to(device=logits.device, dtype=torch.int32)
     return _qsa_stable_topk(logits, starts, lengths, topk)
+
+
+# T06: stable TP1 P2 prefill top-k -------------------------------------------
+
+
+@patch(
+    f"{_QSA}.qsa_indexer.QSAIndexer.select_prefill_tokens",
+    "around",
+    feature=MODEL_COMPAT,
+    row="T06",
+    depends=(
+        f"{_QSA}.kernel.qsa_fast_topk",
+        f"{_RUNTIME_CONTEXT}.get_parallel",
+    ),
+    reason=(
+        "The radix collector gives the sparse prefill softmax a different block "
+        "order across runs. Limit the stable block selector to the Qwen4 TP1 "
+        "P2 prefill indexer on Ada."
+    ),
+)
+def _stable_tp1_p2_prefill_topk(original, self, q, *args, **kwargs):
+    if (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
+        or not q.is_cuda
+        or self.block_topk != 512
+        or get_parallel().tp_size != 1
+        or torch.cuda.get_device_capability(q.device) != (8, 9)
+        or not scope.target_model_active()
+    ):
+        return original(self, q, *args, **kwargs)
+    token = _stable_prefill_selection.set(True)
+    try:
+        return original(self, q, *args, **kwargs)
+    finally:
+        _stable_prefill_selection.reset(token)
 
 
 # T03: select_decode_tokens ----------------------------------------------------
