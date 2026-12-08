@@ -71,6 +71,7 @@ from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels import fast_topk as _plugin_fast_topk
 from sglang_qsa_hisparse.kernels import qsa_sparse_attn as _plugin_sparse_attn
+from sglang_qsa_hisparse.kernels.qsa_decode_topk import stable_decode_topk_512
 from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
 from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     is_fp8_kv_dtype,
@@ -1400,14 +1401,17 @@ def select_decode_tokens(
     if use_fast_topk:
         # Decode rows start at zero, so compressed lengths double as row lengths;
         # skip the generic zero-fill + subtract.
-        from sglang.kernels.ops.attention.fast_topk import fast_topk
+        lengths = compressed_lengths.to(torch.int32)
+        if (
+            os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+            and get_parallel().tp_size == 1
+            and torch.cuda.get_device_capability(q.device) == (8, 9)
+        ):
+            block_indices = stable_decode_topk_512(logits, lengths)
+        else:
+            from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-        block_indices = fast_topk(
-            logits,
-            compressed_lengths.to(torch.int32),
-            topk=self.block_topk,
-            row_starts=None,
-        )
+            block_indices = fast_topk(logits, lengths, topk=self.block_topk, row_starts=None)
     else:
         row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
         block_indices = qsa_fast_topk(
@@ -1440,6 +1444,7 @@ patch(
         "sglang.kernels.ops.attention.fast_topk.fast_topk",
         f"{_RUNTIME_CONTEXT}.get_context",
         f"{_RUNTIME_CONTEXT}.get_exec",
+        f"{_RUNTIME_CONTEXT}.get_parallel",
     ),
     reason=(
         "model_compat: deterministic decode skips the JIT fast_topk and passes "
@@ -1449,9 +1454,11 @@ patch(
         "MQA call and folded into use_fast_topk, so min_scored_len (unscored "
         "short rows, unset logits past each row's length) is requested only "
         "when fast_topk selects; deterministic decode scores every row as in "
-        "the reference, since the stable top-k reads the logits. The inline "
-        "fast_topk import reads the module attribute, the T05 hook, whose "
-        "kernel (the reference's) also writes 0..length-1 for rows that fit k "
+        "the reference, since its stable top-k reads the logits. "
+        "TP1 P2 on Ada uses a stable radix collector with the same short-row "
+        "contract for decode and speculative verification. The inline "
+        "fast_topk import for other cases reads the T05 hook, whose kernel "
+        "(the reference's) also writes 0..length-1 for rows that fit k "
         "and reads nothing past a row's length. "
         "Per-layer indexer code without a backend reference: "
         + _FUNCTION_SCOPE

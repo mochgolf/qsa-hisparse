@@ -288,6 +288,46 @@ def test_stable_topk_is_limited_to_tp1_p2_prefill(
     assert select() == "original"
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_tp1_decode_radix_keeps_short_rows_unscored_and_defers_expansion(
+    target_model, monkeypatch, tp_size
+):
+    from sglang_qsa_hisparse.patches.model_compat import qsa_attention
+
+    monkeypatch.setenv("SGLANG_QSA_HISPARSE_V3", "p2-offload")
+    monkeypatch.setattr(qsa_attention, "get_parallel", lambda: SimpleNamespace(tp_size=tp_size))
+    monkeypatch.setattr(qsa_attention, "is_batch_invariant_mode_enabled", lambda: False)
+    monkeypatch.setattr(qsa_attention, "get_context", lambda: SimpleNamespace(
+        is_config_namespace_published=lambda name: False
+    ))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    target_model(True)
+    q = SimpleNamespace(is_cuda=True, device="cuda:0")
+    indexer = SimpleNamespace(block_topk=512)
+    lengths = torch.tensor([511, 600, 0], dtype=torch.int32)
+    logits = torch.empty(3, 640)
+
+    def score(*args, min_scored_len):
+        assert min_scored_len == 512
+        return logits
+
+    def stable(score_rows, row_lengths):
+        assert score_rows is logits and row_lengths is lengths
+        return "stable"
+
+    def unordered(score_rows, row_lengths, topk, row_starts):
+        assert score_rows is logits and row_lengths is lengths
+        assert topk == 512 and row_starts is None
+        return "unordered"
+
+    monkeypatch.setattr(qsa_attention, "qsa_mqa_decode", score)
+    monkeypatch.setattr(qsa_attention, "stable_decode_topk_512", stable)
+    monkeypatch.setattr("sglang.kernels.ops.attention.fast_topk.fast_topk", unordered)
+    assert qsa_indexer.QSAIndexer.select_decode_tokens(
+        indexer, q, None, None, lengths, 640, None, None, defer_expansion=True
+    ) == ("stable" if tp_size == 1 else "unordered")
+
+
 class _Fp8MhaPool(TypedPoolDouble):
     is_quantized_kv_cache = False
     dtype = FP8
