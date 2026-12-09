@@ -755,6 +755,16 @@
       ],
       "attach": []
     },
+    "Q18": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._require_chain_speculation",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "R01": {
       "feature": "hisparse",
       "patches": [
