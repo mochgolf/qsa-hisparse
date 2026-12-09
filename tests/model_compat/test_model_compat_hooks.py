@@ -170,26 +170,34 @@ def test_stable_hc_mix_launch_runs_the_fork_copy_only_for_the_target(monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("mode", "tp", "ordered"),
+    ("mode", "tp", "batch_size", "rows", "block_j"),
     [
-        (ForwardMode.EXTEND, 1, False),
-        (ForwardMode.DECODE, 1, True),
-        (ForwardMode.TARGET_VERIFY, 1, True),
-        (ForwardMode.DRAFT_EXTEND_V2, 1, True),
-        (ForwardMode.DECODE, 2, False),
+        (ForwardMode.EXTEND, 1, 1, 3, None),
+        (ForwardMode.DECODE, 1, 1, 1, 32),
+        (ForwardMode.TARGET_VERIFY, 1, 1, 3, 16),
+        (ForwardMode.TARGET_VERIFY, 1, 1, 2, 32),
+        (ForwardMode.TARGET_VERIFY, 1, 2, 6, 32),
+        (ForwardMode.DRAFT_EXTEND_V2, 1, 1, 3, 32),
+        (ForwardMode.TARGET_VERIFY, 2, 1, 3, None),
     ],
 )
-def test_hc_decode_scope_changes_only_the_fused_launch(compat, target, monkeypatch, mode, tp, ordered):
+def test_hc_decode_scope_changes_only_the_fused_launch(
+    compat, target, monkeypatch, mode, tp, batch_size, rows, block_j
+):
     monkeypatch.setenv("SGLANG_QSA_HISPARSE_V3", "p2-offload")
+    monkeypatch.setenv("SGLANG_QSA_TP1_VERIFY_HC_J16", "1")
+    monkeypatch.setenv("SGLANG_QSA_TP1_VERIFY_HC_PACKED_DOWN", "1")
     monkeypatch.delenv("SGLANG_QSA_SM89_B1_HC_MIX", raising=False)
     monkeypatch.setattr(hyperconnection, "get_parallel", lambda: SimpleNamespace(tp_size=tp))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
     monkeypatch.setattr(hc_mix, "fused_hc_mix_supported", lambda *a, **kw: True)
     ids = SimpleNamespace(is_cuda=True, device="cuda:0")
-    batch = SimpleNamespace(forward_mode=mode)
+    batch = SimpleNamespace(forward_mode=mode, batch_size=batch_size)
+    packed = object()
     x, down, up = (SimpleNamespace(shape=s, dtype=torch.bfloat16) for s in (
-        (1, 8192), (256, 8192), (8192, 256)
+        (rows, 8192), (256, 8192), (8192, 256)
     ))
+    down._qsa_ordered_hc_packed_down = packed
     calls = []
     monkeypatch.setattr(hc_mix, "fused_hc_mix_sm89_ordered", _recorder("fixed", calls))
     original = _recorder("native", calls)
@@ -199,9 +207,9 @@ def test_hc_decode_scope_changes_only_the_fused_launch(compat, target, monkeypat
 
     hyperconnection._decode_hc_mix_scope(mix, object(), ids, None, batch)
     mix()
-    fixed = ("fixed", (x, down, up), {})
+    fixed = ("fixed", (x, down, up), {"block_j": block_j, "packed_down": packed if block_j == 16 else None})
     native = ("native", (x, down, up, 4, 2048), {})
-    assert calls == [fixed if ordered else native, native]
+    assert calls == [fixed if block_j is not None else native, native]
 
 
 def test_copied_mix_reaches_the_patched_launch_and_the_fork_predicate(compat):
