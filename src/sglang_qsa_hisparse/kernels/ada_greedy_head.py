@@ -32,7 +32,7 @@ def prepare_greedy_head(weight):
 @triton.jit
 def _exact_candidates(
     X, Weight, LowerMax, Upper, Y, N: tl.constexpr, K: tl.constexpr,
-    M: tl.constexpr, BM: tl.constexpr, COLS: tl.constexpr,
+    M: tl.constexpr, BM: tl.constexpr, COLS: tl.constexpr, FLOOR: tl.constexpr,
 ):
     ids = tl.program_id(0) * COLS + tl.arange(0, COLS)
     rows = tl.arange(0, BM)
@@ -49,9 +49,9 @@ def _exact_candidates(
             x = tl.load(X + rows[:, None] * K + k[None, :], rows[:, None] < M, 0)
             acc = tl.fma(weight[None, :, :].to(tl.float32), x[:, None, :].to(tl.float32), acc)
         sums = _sum_decode_lanes(tl.reshape(acc, (BM * COLS, 16)), BM * COLS, 16)
-        result = tl.where(candidates, tl.reshape(sums, (BM, COLS)), -float("inf"))
+        result = tl.where(candidates, tl.reshape(sums, (BM, COLS)), FLOOR)
     else:
-        result = tl.full((BM, COLS), -float("inf"), tl.float32)
+        result = tl.full((BM, COLS), FLOOR, tl.float32)
     tl.store(Y + rows[:, None] * N + ids[None, :], result, rows[:, None] < M)
 
 
@@ -91,8 +91,11 @@ def project_greedy_head(x, weight, quantized, scales, bounds):
     out = x.new_empty((x.shape[0], weight.shape[0]))
     n, k = weight.shape
     m = x.shape[0]
+    # If the best lower endpoint is the dtype minimum, every finite upper
+    # endpoint already qualifies. Otherwise this floor cannot win or tie.
+    floor = torch.finfo(out.dtype).min
     _exact_candidates[(n // cols,)](
         x, weight, lower, upper, out, n, k, m,
-        triton.next_power_of_2(m), cols, num_warps=4,
+        triton.next_power_of_2(m), cols, floor, num_warps=4,
     )
     return out

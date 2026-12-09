@@ -23,7 +23,8 @@ def test_certified_head_keeps_exact_tied_winners():
     candidate = project_greedy_head(x, weight, *prepare_greedy_head(weight))
     assert reference[0].argmax() == 1
     assert torch.equal(candidate.argmax(dim=1), reference.argmax(dim=1))
-    retained = candidate.isfinite()
+    assert candidate.isfinite().all()
+    retained = candidate > torch.finfo(candidate.dtype).min
     assert torch.equal(candidate[retained].view(torch.int16), reference[retained].view(torch.int16))
     assert candidate[0, 1] == candidate[0, 2]
 
@@ -35,7 +36,7 @@ def test_only_unconstrained_greedy_batches_use_the_certified_graph(monkeypatch):
         is_all_greedy=True, grammars=None, grammar_mask=None, logit_bias=None,
         has_custom_logit_processor=False, acc_additive_penalties=None,
         acc_scaling_penalties=None, penalizer_orchestrator=None, return_sampling_masks=None,
-        return_sampling_support_logprobs=None,
+        return_sampling_support_logprobs=None, has_watermark_candidates=False,
     )
     batch = SimpleNamespace(
         batch_size=1, forward_mode=mode, return_logprob=False, sampling_info=sampling,
@@ -43,15 +44,21 @@ def test_only_unconstrained_greedy_batches_use_the_certified_graph(monkeypatch):
     def native(*_):
         return None
 
+    runner = SimpleNamespace(model_runner=SimpleNamespace(canary_manager=None))
     choose = ada_small_bf16._select_certified_head_variant
-    assert choose(native, None, batch) == "qsa-certified-greedy"
+    assert choose(native, runner, batch) == "qsa-certified-greedy"
     sampling.grammars = [object()]
-    assert choose(native, None, batch) is None
+    assert choose(native, runner, batch) is None
     sampling.grammars = None
     batch.return_logprob = True
-    assert choose(native, None, batch) is None
+    assert choose(native, runner, batch) is None
     batch.return_logprob = False
-    assert choose(lambda *_: "lora", None, batch) == "lora"
+    sampling.has_watermark_candidates = True
+    assert choose(native, runner, batch) is None
+    sampling.has_watermark_candidates = False
+    runner.model_runner.canary_manager = object()
+    assert choose(native, runner, batch) is None
+    assert choose(lambda *_: "lora", runner, batch) == "lora"
 
 
 def test_capture_keeps_the_full_logits_graph(monkeypatch):

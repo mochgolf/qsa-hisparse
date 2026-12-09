@@ -85,6 +85,8 @@ def _select_certified_head_variant(original, self, forward_batch):
             and sampling.is_all_greedy
             and not forward_batch.return_logprob
             and not sampling.has_custom_logit_processor
+            and not sampling.has_watermark_candidates
+            and self.model_runner.canary_manager is None
             and not any(grammar is not None for grammar in (sampling.grammars or ()))
             and sampling.grammar_mask is None
             and sampling.logit_bias is None
