@@ -4,11 +4,12 @@ import os
 from contextvars import ContextVar
 
 import torch
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels.ada_gdn_verify import packed_gdn_verify
-from sglang_qsa_hisparse.kernels.ada_small_bf16 import small_bf16_projection
+from sglang_qsa_hisparse.kernels.ada_small_bf16 import decode_order_bf16_projection, small_bf16_projection
 from sglang_qsa_hisparse.patching import patch
 
 
@@ -160,19 +161,11 @@ def _skinny_linear(original, self, layer, x, bias=None):
     ):
         if (
             bias is None
-            and layer.weight.shape == (2048, 4096)
+            and layer.weight.shape in ((9216, 2048), (2048, 4096))
             and x.is_contiguous()
             and layer.weight.is_contiguous()
         ):
-            # Ada's strided-batch GEMV on 1024 output rows preserves the
-            # native one-token reduction for the GDN and QSA output weights.
-            # A smaller tile lets the three products reuse the weight in L2.
-            rows = x.unsqueeze(1)
-            tiles = [
-                torch.bmm(rows, weight.T.expand(3, -1, -1))
-                for weight in layer.weight.split(1024, dim=0)
-            ]
-            return torch.cat(tiles, dim=-1).squeeze(1)
+            return decode_order_bf16_projection(x, layer.weight)
         return torch.cat([original(self, layer, row, bias) for row in x.split(1)], dim=0)
     if _verify.get():
         out = _planned_projection(x, layer.weight, bias, _VERIFY_PLANS, verify=True)
@@ -200,10 +193,11 @@ def _gdn_input_projection(original, self, hidden_states):
         and self._fused_in_proj_weight.shape == (12352, 2048)
         and hidden_states.dtype == self._fused_in_proj_weight.dtype == torch.bfloat16
     ):
-        # A strided batch of one-row products keeps the packed native GEMV
-        # arithmetic. A single GEMM with three rows changes its rounding.
         weight = self._fused_in_proj_weight
-        out = torch.bmm(hidden_states.unsqueeze(1), weight.T.expand(3, -1, -1)).squeeze(1)
+        if hidden_states.is_contiguous() and weight.is_contiguous():
+            out = decode_order_bf16_projection(hidden_states, weight)
+        else:
+            out = torch.bmm(hidden_states.unsqueeze(1), weight.T.expand(3, -1, -1)).squeeze(1)
         width = self._fused_in_proj_qkvz_width
         return out[:, :width], out[:, width:]
     if _verify.get() and self._fused_in_proj_weight is not None:
@@ -263,6 +257,19 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
         and hidden_states.dtype == torch.bfloat16
         and out is None
     ):
+        weight = getattr(lm_head, "weight", None)
+        if (
+            weight is not None
+            and weight.shape == (248320, 2048)
+            and weight.dtype == torch.bfloat16
+            and embedding_bias is None
+            and type(getattr(lm_head, "quant_method", None)) is UnquantizedEmbeddingMethod
+            and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+            and self.rl_on_policy_target is None
+            and hidden_states.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            return decode_order_bf16_projection(hidden_states, weight)
         return torch.cat([
             original(self, row, lm_head, embedding_bias) for row in hidden_states.split(1)
         ], dim=0)

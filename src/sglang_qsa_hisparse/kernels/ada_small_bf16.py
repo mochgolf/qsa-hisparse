@@ -52,3 +52,47 @@ def small_bf16_projection(x, weight, plan):
     if splits > 1:
         _reduce[(triton.cdiv(m * n, 512),)](partials, output, m * n, splits, 512, num_warps=4)
     return output
+
+
+@triton.jit
+def _sum_halves(values, HALF: tl.constexpr):
+    lower, upper = tl.split(tl.permute(tl.reshape(values, (2, 2, HALF)), (0, 2, 1)))
+    return lower + upper
+
+
+@triton.jit
+def _sum_decode_lanes(values):
+    # Match the native single-row GEMV's 8, 4, 2, 1 reduction.
+    values = _sum_halves(values, 8)
+    values = _sum_halves(values, 4)
+    values = _sum_halves(values, 2)
+    return tl.reshape(_sum_halves(values, 1), (2,))
+
+
+@triton.jit
+def _decode_order_projection(x, weight, out, N: tl.constexpr, K: tl.constexpr):
+    cols = tl.program_id(0) * 2 + tl.arange(0, 2)
+    lane = tl.arange(0, 16)
+    acc0 = tl.zeros((2, 16), tl.float32)
+    acc1 = tl.zeros((2, 16), tl.float32)
+    acc2 = tl.zeros((2, 16), tl.float32)
+    for stripe in tl.range(K // 16, loop_unroll_factor=8):
+        depth = stripe * 16 + lane
+        w = tl.load(weight + cols[:, None] * K + depth[None, :]).to(tl.float32)
+        x0 = tl.load(x + depth).to(tl.float32)
+        x1 = tl.load(x + K + depth).to(tl.float32)
+        x2 = tl.load(x + 2 * K + depth).to(tl.float32)
+        acc0 = tl.fma(w, x0[None, :], acc0)
+        acc1 = tl.fma(w, x1[None, :], acc1)
+        acc2 = tl.fma(w, x2[None, :], acc2)
+    tl.store(out + cols, _sum_decode_lanes(acc0))
+    tl.store(out + N + cols, _sum_decode_lanes(acc1))
+    tl.store(out + 2 * N + cols, _sum_decode_lanes(acc2))
+
+
+def decode_order_bf16_projection(x, weight):
+    """Share each BF16 weight across three contiguous vectors on SM89."""
+    n, k = weight.shape
+    out = x.new_empty((3, n))
+    _decode_order_projection[(n // 2,)](x, weight, out, n, k, num_warps=1)
+    return out
