@@ -249,6 +249,20 @@
       ],
       "attach": []
     },
+    "D16": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner.execute",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.kernels.ops.memory.small_copy.try_small_copy",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
