@@ -1,4 +1,31 @@
 {
+  "sglang.kernels.ops.attention.fla.fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode_kernel": {
+    "def_line": 188,
+    "file": "sglang/kernels/ops/attention/fla/fused_recurrent.py",
+    "first_line": 187,
+    "kind": "function",
+    "module_sha256": "4d6c4721acaa785614c1477ea4d9a4396be575121608607b47049c2ba9beefcc",
+    "qualname": "fused_recurrent_gated_delta_rule_packed_decode_kernel",
+    "sha256": "e3b062b98c55d4d272e1b9d87d51dadc743e121240bd38a0c7c4c12409c62a83"
+  },
+  "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify": {
+    "def_line": 225,
+    "file": "sglang/srt/layers/attention/linear/kernels/gdn_triton.py",
+    "first_line": 225,
+    "kind": "function",
+    "module_sha256": "6e4658d40532c4112839302cb7c351125b38bffb27d11d7b9558540c9f32343e",
+    "qualname": "TritonGDNKernel.target_verify",
+    "sha256": "6c264f51e9247497d07042c728226c27b47fb23cc6f227b72dbba2989553861e"
+  },
+  "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head": {
+    "def_line": 1199,
+    "file": "sglang/srt/layers/logits_processor.py",
+    "first_line": 1199,
+    "kind": "function",
+    "module_sha256": "9829e7511486b1d92894f23ac2a388c8115c38e7a2c125e5f12fc9fc3ac99c27",
+    "qualname": "LogitsProcessor._compute_lm_head",
+    "sha256": "c41da9c7aa22a0330ab0980deeae8cc91ac8c61573133dcf54534921adc7508c"
+  },
   "sglang.srt.managers.scheduler.Scheduler.update_cache_from_scheduler": {
     "def_line": 6568,
     "file": "sglang/srt/managers/scheduler.py",
@@ -7,6 +34,15 @@
     "module_sha256": "8e054141ee63a6572919be3a07e227d41d8693ddbbdc7c2f713652051b50ba59",
     "qualname": "Scheduler.update_cache_from_scheduler",
     "sha256": "a44ff95f0b84574b9e83f076bce1698c8a7bf098f2962b3c12b621edff659cd6"
+  },
+  "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward": {
+    "def_line": 799,
+    "file": "sglang/srt/models/qwen2_moe.py",
+    "first_line": 799,
+    "kind": "function",
+    "module_sha256": "b353bea2c2fbfc57ea27f9b1f703d4f1863c2e63b732faf7ff22054ccccd375a",
+    "qualname": "Qwen2MoeSparseMoeBlock.forward",
+    "sha256": "276bfd56d5b600dee4353d80b3b754c8981e7928ed8ab03be922ad8970f738b5"
   },
   "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj": {
     "def_line": 835,

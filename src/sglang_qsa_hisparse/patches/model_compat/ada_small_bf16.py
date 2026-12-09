@@ -4,15 +4,23 @@ import os
 from contextvars import ContextVar
 
 import torch
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
+from sglang_qsa_hisparse.kernels.ada_gdn_verify import packed_gdn_verify
 from sglang_qsa_hisparse.kernels.ada_small_bf16 import small_bf16_projection
 from sglang_qsa_hisparse.patching import patch
 
 
 _decode = ContextVar("qsa_sm89_bf16_small_decode", default=False)
 _verify = ContextVar("qsa_sm89_bf16_small_verify", default=False)
+_verify_parity = ContextVar("qsa_sm89_tp1_verify_parity", default=False)
+
+
+def target_verify_uses_decode_math():
+    return _verify_parity.get()
+
+
 # One plan per weight shape keeps the FP32 reduction order independent of M.
 # The larger GDN and QSA input projections already reach the DRAM limit.
 _PLANS = {
@@ -72,19 +80,43 @@ def _small_projection_scope(original, self, input_ids, positions, forward_batch,
     reason="Select the TP1 Ada projection plans only while capturing or running target verify.",
 )
 def _target_projection_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
+    fast_projection = os.environ.get("SGLANG_QSA_SM89_VERIFY_BF16") == "1"
+    decode_math = os.environ.get("SGLANG_QSA_TP1_VERIFY_PARITY") == "1"
     if (
-        os.environ.get("SGLANG_QSA_SM89_VERIFY_BF16") != "1"
+        not (fast_projection or decode_math)
         or not forward_batch.forward_mode.is_target_verify()
         or get_parallel().tp_size != 1
         or get_lora().enable_lora
         or torch.compiler.is_compiling()
     ):
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
-    token = _verify.set(True)
+    decode_math = decode_math and _supports_decode_math(input_ids, forward_batch)
+    token = _verify.set(fast_projection)
+    parity_token = _verify_parity.set(decode_math)
     try:
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     finally:
+        _verify_parity.reset(parity_token)
         _verify.reset(token)
+
+
+def _supports_decode_math(input_ids, forward_batch):
+    if (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
+        or get_parallel().pp_size != 1
+        or forward_batch.batch_size != 1
+        or input_ids is None
+        or input_ids.shape != (3,)
+        or not input_ids.is_cuda
+        or torch.cuda.get_device_capability(input_ids.device) != (8, 9)
+    ):
+        return False
+    config = get_spec()
+    return (
+        config.speculative_algorithm == "EAGLE"
+        and config.speculative_num_steps == 2
+        and config.speculative_eagle_topk == 1
+    )
 
 
 def _planned_projection(x, weight, bias, plans, *, verify=False):
@@ -120,6 +152,13 @@ def _planned_projection(x, weight, bias, plans, *, verify=False):
     reason="Use measured skinny BF16 Tensor Core plans on SM89 decode projections.",
 )
 def _skinny_linear(original, self, layer, x, bias=None):
+    if (
+        target_verify_uses_decode_math()
+        and x.ndim == 2
+        and x.shape[0] == 3
+        and x.dtype == layer.weight.dtype == torch.bfloat16
+    ):
+        return torch.cat([original(self, layer, row, bias) for row in x.split(1)], dim=0)
     if _verify.get():
         out = _planned_projection(x, layer.weight, bias, _VERIFY_PLANS, verify=True)
         if out is not None:
@@ -139,6 +178,19 @@ def _skinny_linear(original, self, layer, x, bias=None):
     reason="Apply the verify plan to the fused GDN input projection, which bypasses LinearMethod.",
 )
 def _gdn_input_projection(original, self, hidden_states):
+    if (
+        target_verify_uses_decode_math()
+        and self._fused_in_proj_weight is not None
+        and hidden_states.shape == (3, 2048)
+        and self._fused_in_proj_weight.shape == (12352, 2048)
+        and hidden_states.dtype == self._fused_in_proj_weight.dtype == torch.bfloat16
+    ):
+        # A strided batch of one-row products keeps the packed native GEMV
+        # arithmetic. A single GEMM with three rows changes its rounding.
+        weight = self._fused_in_proj_weight
+        out = torch.bmm(hidden_states.unsqueeze(1), weight.T.expand(3, -1, -1)).squeeze(1)
+        width = self._fused_in_proj_qkvz_width
+        return out[:, :width], out[:, width:]
     if _verify.get() and self._fused_in_proj_weight is not None:
         out = _planned_projection(
             hidden_states, self._fused_in_proj_weight, None, _VERIFY_PLANS, verify=True
@@ -147,3 +199,76 @@ def _gdn_input_projection(original, self, hidden_states):
             width = self._fused_in_proj_qkvz_width
             return out[:, :width], out[:, width:]
     return original(self, hidden_states)
+
+
+@patch(
+    "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D10",
+    depends=(
+        "sglang.kernels.ops.attention.fla.fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode_kernel",
+    ),
+    reason="Use the packed decode recurrence and retain each target verification snapshot.",
+)
+def _gdn_recurrence(
+    original, self, A_log, dt_bias, q, k, v, a, b, *,
+    ssm_states, cache_indices, query_start_loc, intermediate_states_buffer,
+    intermediate_state_indices, cache_steps, retrieve_parent_token, **kwargs,
+):
+    states = {
+        "ssm_states": ssm_states,
+        "cache_indices": cache_indices,
+        "intermediate_states_buffer": intermediate_states_buffer,
+        "intermediate_state_indices": intermediate_state_indices,
+    }
+    if target_verify_uses_decode_math() and cache_steps == 3 and retrieve_parent_token is None:
+        out = packed_gdn_verify(A_log, dt_bias, q, k, v, a, b, **states)
+        if out is not None:
+            return out
+    return original(
+        self, A_log, dt_bias, q, k, v, a, b,
+        query_start_loc=query_start_loc, cache_steps=cache_steps,
+        retrieve_parent_token=retrieve_parent_token, **states, **kwargs,
+    )
+
+
+@patch(
+    "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D11",
+    reason="Use the native one-row logit arithmetic for the full target vocabulary.",
+)
+def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None, *, out=None):
+    if (
+        target_verify_uses_decode_math()
+        and hidden_states.ndim == 2
+        and hidden_states.shape[0] == 3
+        and hidden_states.dtype == torch.bfloat16
+        and out is None
+    ):
+        return torch.cat([
+            original(self, row, lm_head, embedding_bias) for row in hidden_states.split(1)
+        ], dim=0)
+    return original(self, hidden_states, lm_head, embedding_bias, out=out)
+
+
+@patch(
+    "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D12",
+    reason="Keep Marlin's split-K grouping identical to a single-token decode.",
+)
+def _target_moe(original, self, hidden_states, forward_batch=None, defer_finalize=False):
+    if (
+        target_verify_uses_decode_math()
+        and hidden_states.shape == (3, 2048)
+        and hidden_states.dtype == torch.bfloat16
+        and not defer_finalize
+    ):
+        return torch.cat([
+            original(self, row, forward_batch) for row in hidden_states.split(1)
+        ], dim=0)
+    return original(self, hidden_states, forward_batch, defer_finalize)

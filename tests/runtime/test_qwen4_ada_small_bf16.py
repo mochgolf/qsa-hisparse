@@ -78,3 +78,60 @@ def test_target_verify_plan_preserves_the_bf16_dot_on_three_rows(shape):
     expected = (x.double() @ w.double().T).bfloat16()
     actual = ada.small_bf16_projection(x, w, ada._VERIFY_PLANS[shape])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_packed_decode,
+    )
+    from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires Ada")
+    rng = torch.Generator(device="cuda").manual_seed(127)
+
+    def bf16(shape):
+        return torch.randn(shape, device="cuda", generator=rng).to(torch.bfloat16)
+
+    mixed_qkv = bf16((3, 8192))
+    a, b = bf16((3, 32)), bf16((3, 32))
+    A_log, bias = bf16((32,)).float(), bf16((32,))
+    state = bf16((2, 32, 128, 128)).float() * 0.125
+    initial = state.clone()
+    snapshots = state.new_zeros((2, 3, 32, 128, 128))
+    expected = mixed_qkv.new_empty((1, 3, 32, 128))
+    slot = torch.tensor([1], dtype=torch.int32, device="cuda")
+    for step in range(3):
+        out = mixed_qkv.new_empty((1, 1, 32, 128))
+        rows = slice(step, step + 1)
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv[rows], a[rows], b[rows], A_log, bias, 128 ** -0.5,
+            state, out, slot, True,
+        )
+        snapshots[1, step].copy_(state[1])
+        expected[:, step:step + 1].copy_(out)
+
+    q, k, v = (part.reshape(1, 3, -1, 128) for part in mixed_qkv.split((2048, 2048, 4096), dim=1))
+    states = torch.zeros_like(snapshots)
+    live = initial.clone()
+    options = dict(
+        ssm_states=live, cache_indices=slot, intermediate_states_buffer=states,
+        intermediate_state_indices=slot, cache_steps=3, retrieve_parent_token=None,
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+    )
+    native_verify = TritonGDNKernel.target_verify
+    native = native_verify(TritonGDNKernel(), A_log, bias, q, k, v, a, b, **options)
+    assert not torch.equal(native, expected)
+    states.zero_()
+    scope = ada._verify_parity.set(True)
+    try:
+        candidate = ada._gdn_recurrence(
+            native_verify, TritonGDNKernel(), A_log, bias, q, k, v, a, b, **options
+        )
+    finally:
+        ada._verify_parity.reset(scope)
+    torch.testing.assert_close(candidate, expected, atol=0, rtol=0)
+    torch.testing.assert_close(states, snapshots, atol=0, rtol=0)
+    torch.testing.assert_close(live, initial, atol=0, rtol=0)

@@ -82,6 +82,7 @@ from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     sparse_gqa_packed_decode_triton,
 )
 from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
+from sglang_qsa_hisparse.patches.model_compat.ada_small_bf16 import target_verify_uses_decode_math
 from sglang_qsa_hisparse.patching import attach_value, patch
 
 _BACKEND_MODULE = "sglang.srt.layers.attention.qwen_sparse_attn_backend"
@@ -1060,7 +1061,8 @@ def _forward_paged_attention(
             or self._is_speculative_paged_mode(forward_batch.forward_mode)
         )
     )
-    use_direct_kv = verify_graph or (
+    # Keep the selected P2 KV bytes and use the ordinary decode FA2 arithmetic.
+    use_direct_kv = (verify_graph and not target_verify_uses_decode_math()) or (
         use_sm89_split and os.environ.get("SGLANG_QSA_SM89_DIRECT_KV") == "1"
     )
     if (
@@ -1221,7 +1223,8 @@ patch(
         "model_compat (both; rule 2): qsa_hisparse.selected buffers, trtllm "
         "disabled under HiSparse, NVTX ranges, FP8 scratch dtype and descales "
         "(also on the reference read, production bdb935d70f), FA2 graph "
-        "wrapper, capture_decode. replace (171). Uses the plugin Q01 resolver, "
+        "wrapper, capture_decode. The TP1 parity scope also uses FA2 during "
+        "target verify. Uses the plugin Q01 resolver, "
         "A09 launcher, A11 packed decode, A12 reference and A01 "
         "is_fp8_kv_dtype. Copy: the reference's definition (production merged "
         "the pin's ROCm branch into its qsa.fa2_attention range). "

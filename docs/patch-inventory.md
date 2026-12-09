@@ -511,8 +511,11 @@ These plugin-only rows have no reference hunk in Appendix A.
 | D05 | skinny86 | Select tuned SM89 small-batch BF16 projections with FP32 partials and ordered reduction | model_compat | `sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply` | around | D04 | W4 | plugin-only |
 | D06 | Qwen4 MTP | Finish deferred host verification after the draft graph is queued | hisparse | `sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.forward_batch_generation` | around | PackedVerifyCommit, QSA P2 non-overlap scheduling | W4 | plugin-only |
 | D07 | Qwen4 TP1 MTP | Finish deferred host verification after the scheduler copies new sequence lengths | hisparse | `sglang.srt.managers.scheduler.Scheduler.update_cache_from_scheduler` | after | D06, QSA P2 non-overlap scheduling | W4 | plugin-only |
-| D08 | Qwen4 TP1 MTP | Limit the opt-in Ada BF16 target projections to target verify | model_compat | `sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.forward` | around | D05, D09 | W4 | plugin-only |
-| D09 | Qwen4 TP1 MTP | Apply the opt-in verify projection to the fused GDN input | model_compat | `sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj` | around | D08 | W4 | plugin-only |
+| D08 | Qwen4 TP1 MTP | Scope Ada verify projection plans and the optional one-request P2 arithmetic to target verify | model_compat | `sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.forward` | around | D05, D09–D12, Q12 | W4 | plugin-only |
+| D09 | Qwen4 TP1 MTP | Apply the scoped verify projection to the fused GDN input | model_compat | `sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj` | around | D08 | W4 | plugin-only |
+| D10 | Qwen4 TP1 MTP | Use packed single-token GDN arithmetic on a linear three-token chain and save each commit snapshot | model_compat | `sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify` | around | D08, native packed decode recurrence | W4 | plugin-only |
+| D11 | Qwen4 TP1 MTP | Compute full-vocabulary target logits with native one-row projection arithmetic | model_compat | `sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head` | around | D08 | W4 | plugin-only |
+| D12 | Qwen4 TP1 MTP | Keep native per-token Marlin grouping during target verify | model_compat | `sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward` | around | D08 | W4 | plugin-only |
 
 ## Appendix A. Hunk → row map (every hunk exactly once)
 

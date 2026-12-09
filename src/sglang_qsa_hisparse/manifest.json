@@ -181,6 +181,36 @@
       ],
       "attach": []
     },
+    "D10": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D11": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D12": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [

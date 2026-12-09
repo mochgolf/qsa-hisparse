@@ -125,7 +125,9 @@ RESOLVED: dict[str, str] = {
     ),
     "Q12": (
         "Add an opt-in SM89 single-row sparse attention path. The supported "
-        "KV layout, mask and fallback are guarded before dispatch."
+        "KV layout, mask and fallback are guarded before dispatch. The "
+        "TP1 parity scope uses ordinary decode's FA2 math for target verify "
+        "with the same selected P2 buffers."
     ),
     "Z03": (
         "Add opt-in Ada packed dense and W4 expert methods to the existing "
