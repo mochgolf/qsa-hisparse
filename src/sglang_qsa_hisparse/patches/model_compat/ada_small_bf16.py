@@ -25,6 +25,7 @@ _verify = ContextVar("qsa_sm89_bf16_small_verify", default=False)
 _verify_parity = ContextVar("qsa_sm89_tp1_verify_parity", default=False)
 _certified_head_capture = ContextVar("qsa_certified_greedy_head_capture", default=False)
 _DECODE_GRAPH_RUNNER = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner"
+_CERTIFIED_HEAD_VARIANT = "qsa-certified-greedy"
 
 
 def target_verify_uses_decode_math():
@@ -37,6 +38,7 @@ def _uses_certified_head_graph(runner):
         and runner.capture_forward_mode.is_target_verify()
         and runner.captured_req_width == 4
         and not runner.ragged_verify_mode
+        and not runner.record_nolora_graph
         and getattr(
             getattr(runner.model_runner.model, "lm_head", None), "_qsa_certified_head", None
         ) is not None
@@ -48,51 +50,55 @@ def _uses_certified_head_graph(runner):
     "around",
     feature=MODEL_COMPAT,
     row="D17",
-    reason="Record a certified full-vocabulary argmax path in the single-request target graph.",
+    reason="Record the certified single-request target graph alongside the full-logits graph.",
 )
-def _capture_certified_head(original, self, size, *args, **kwargs):
-    if size != 1 or not _uses_certified_head_graph(self):
-        return original(self, size, *args, **kwargs)
-    token = _certified_head_capture.set(True)
-    try:
-        return original(self, size, *args, **kwargs)
-    finally:
-        _certified_head_capture.reset(token)
+def _capture_certified_head(original, self, size, forward, variant_label=None, attention_variant=None):
+    result = original(self, size, forward, variant_label, attention_variant)
+    if size == 1 and variant_label is None and _uses_certified_head_graph(self):
+        token = _certified_head_capture.set(True)
+        try:
+            original(self, size, forward, _CERTIFIED_HEAD_VARIANT, attention_variant)
+        finally:
+            _certified_head_capture.reset(token)
+    return result
 
 
 @patch(
-    f"{_DECODE_GRAPH_RUNNER}.can_run_graph",
+    f"{_DECODE_GRAPH_RUNNER}._resolve_lora_variant",
     "around",
     feature=MODEL_COMPAT,
     row="D17",
-    reason="Use the certified graph only when verify consumes the unconstrained greedy argmax.",
+    reason="Use the native shape key to dispatch unconstrained greedy verification to the certified graph.",
 )
-def _certified_head_replay_scope(original, self, forward_batch):
+def _select_certified_head_variant(original, self, forward_batch):
+    # LoRA and the certified head use mutually exclusive graph configurations.
+    variant = original(self, forward_batch)
     if (
-        forward_batch.batch_size == 1
+        variant is None
+        and forward_batch.batch_size == 1
         and forward_batch.forward_mode.is_target_verify()
         and _uses_certified_head_graph(self)
     ):
         sampling = forward_batch.sampling_info
         if (
-            sampling is None
-            or not sampling.is_all_greedy
-            or forward_batch.return_logprob
-            or sampling.has_custom_logit_processor
-            or any(grammar is not None for grammar in (sampling.grammars or ()))
-            or sampling.grammar_mask is not None
-            or sampling.logit_bias is not None
-            or sampling.acc_additive_penalties is not None
-            or sampling.acc_scaling_penalties is not None
-            or any(sampling.return_sampling_masks or ())
-            or any(sampling.return_sampling_support_logprobs or ())
-            or (
-                sampling.penalizer_orchestrator is not None
-                and sampling.penalizer_orchestrator.is_required
+            sampling is not None
+            and sampling.is_all_greedy
+            and not forward_batch.return_logprob
+            and not sampling.has_custom_logit_processor
+            and not any(grammar is not None for grammar in (sampling.grammars or ()))
+            and sampling.grammar_mask is None
+            and sampling.logit_bias is None
+            and sampling.acc_additive_penalties is None
+            and sampling.acc_scaling_penalties is None
+            and not any(sampling.return_sampling_masks or ())
+            and not any(sampling.return_sampling_support_logprobs or ())
+            and (
+                sampling.penalizer_orchestrator is None
+                or not sampling.penalizer_orchestrator.is_required
             )
         ):
-            return False
-    return original(self, forward_batch)
+            return _CERTIFIED_HEAD_VARIANT
+    return variant
 
 
 # One plan per weight shape keeps the FP32 reduction order independent of M.

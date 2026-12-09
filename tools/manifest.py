@@ -40,7 +40,7 @@ OVERRIDES = {
     "D17": {
         "patches": [
             {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape", "hook_type": "around"},
-            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph", "hook_type": "around"},
+            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant", "hook_type": "around"},
         ],
     },
     "E08": {

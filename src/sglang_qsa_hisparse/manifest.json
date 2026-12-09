@@ -271,7 +271,7 @@
           "hook_type": "around"
         },
         {
-          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph",
+          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant",
           "hook_type": "around"
         }
       ],

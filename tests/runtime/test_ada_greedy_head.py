@@ -40,10 +40,26 @@ def test_only_unconstrained_greedy_batches_use_the_certified_graph(monkeypatch):
     batch = SimpleNamespace(
         batch_size=1, forward_mode=mode, return_logprob=False, sampling_info=sampling,
     )
-    native = lambda *_: True
-    assert ada_small_bf16._certified_head_replay_scope(native, None, batch)
+    def native(*_):
+        return None
+
+    choose = ada_small_bf16._select_certified_head_variant
+    assert choose(native, None, batch) == "qsa-certified-greedy"
     sampling.grammars = [object()]
-    assert not ada_small_bf16._certified_head_replay_scope(native, None, batch)
+    assert choose(native, None, batch) is None
     sampling.grammars = None
     batch.return_logprob = True
-    assert not ada_small_bf16._certified_head_replay_scope(native, None, batch)
+    assert choose(native, None, batch) is None
+    batch.return_logprob = False
+    assert choose(lambda *_: "lora", None, batch) == "lora"
+
+
+def test_capture_keeps_the_full_logits_graph(monkeypatch):
+    monkeypatch.setattr(ada_small_bf16, "_uses_certified_head_graph", lambda _: True)
+    captures = []
+
+    def capture(runner, size, forward, variant, attention_variant):
+        captures.append((size, variant, ada_small_bf16._certified_head_capture.get()))
+
+    ada_small_bf16._capture_certified_head(capture, None, 1, None)
+    assert captures == [(1, None, False), (1, "qsa-certified-greedy", True)]
