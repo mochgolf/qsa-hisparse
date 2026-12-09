@@ -19,6 +19,7 @@ class Request:
 
 
 def test_empty_single_rank_staging_skips_collective(monkeypatch):
+    monkeypatch.delenv("SGLANG_QSA_P2_VALIDATE_INITIAL_PAIR", raising=False)
     def unexpected_collective(*args, **kwargs):
         pytest.fail("One rank has no peer staging queue")
 

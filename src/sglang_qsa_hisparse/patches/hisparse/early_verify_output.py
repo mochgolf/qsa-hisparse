@@ -8,6 +8,10 @@ from dataclasses import dataclass
 import torch
 
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_alloc_reserve_per_decode,
+    page_aligned_decode_alloc_lens,
+)
 from sglang.srt.utils.common import async_d2h
 
 from sglang_qsa_hisparse.features import HISPARSE
@@ -17,6 +21,7 @@ from sglang_qsa_hisparse.patching import patch
 _SCHEDULER = "sglang.srt.managers.scheduler.Scheduler"
 _WORKER = "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2"
 _RESULT = "sglang.srt.managers.utils.GenerationBatchResult"
+_EAGLE_UTILS = "sglang.srt.speculative.eagle_utils"
 _SCOPE = ContextVar("qsa_tp1_early_verify_output", default=None)
 
 
@@ -147,4 +152,44 @@ def _reuse_early_verify_output(original, self, return_logprob, return_hidden_sta
         return original(self, return_logprob, return_hidden_states)
     del self._qsa_early_verify_output
     self.next_token_ids, self.accept_lens, self.copy_done = prepared
+    return None
+
+
+@patch(
+    f"{_EAGLE_UTILS}.eagle_prepare_for_decode",
+    "around",
+    feature=HISPARSE,
+    row="D15",
+    depends=(
+        "sglang.srt.mem_cache.allocation_sizing.get_alloc_reserve_per_decode",
+        "sglang.srt.mem_cache.allocation_sizing.page_aligned_decode_alloc_lens",
+        "sglang.srt.mem_cache.allocation.alloc_for_spec_decode",
+    ),
+    reason="Keep already reserved decode pages on the host-only bookkeeping path.",
+)
+def _reuse_reserved_draft_pages(original, batch):
+    coordinator = batch.hisparse_coordinator
+    if (
+        os.environ.get("SGLANG_QSA_TP1_EARLY_VERIFY_OUTPUT") != "1"
+        or len(batch.reqs) != 1
+        or batch.seq_lens_cpu is None
+        or not getattr(coordinator, "uses_qsa_hisparse_leases", False)
+        or not coordinator.adapter.finish_verify_at_scheduler
+        or coordinator.adapter.verify_width != 3
+        or batch.tree_cache.supports_swa()
+        or batch.sampling_info.penalizer_orchestrator.is_required
+    ):
+        return original(batch)
+
+    _, reserved, needed = page_aligned_decode_alloc_lens(
+        batch.reqs,
+        reserve=get_alloc_reserve_per_decode(),
+        page_size=batch.token_to_kv_pool_allocator.page_size,
+    )
+    if needed:
+        return original(batch)
+
+    req = batch.reqs[0]
+    req.decode_batch_idx += 1
+    req.kv.allocate_spec_decode(reserved[0])
     return None

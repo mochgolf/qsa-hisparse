@@ -239,6 +239,16 @@
       ],
       "attach": []
     },
+    "D15": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_utils.eagle_prepare_for_decode",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
