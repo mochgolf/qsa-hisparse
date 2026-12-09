@@ -284,6 +284,11 @@ def _hc_mix_stable_persistent_kernel(
     offs_j = tl.arange(0, BLOCK_J)
     offs_r = tl.arange(0, BLOCK_R)
     offs_g = tl.arange(0, HC)
+    up_pipeline_stages: tl.constexpr = 2 if BLOCK_J == 16 else None
+    if BLOCK_J == 16:
+        # J16 stores the lower shuffle pair. Swap the pairs so that it
+        # contracts the same two products into FMAs as the J32 epilogue.
+        offs_g = offs_g ^ 2
     j_blocks = tl.cdiv(HS, BLOCK_J)
     for jb in range(pid, j_blocks, num_ctas):
         j = jb * BLOCK_J + offs_j
@@ -294,7 +299,7 @@ def _hc_mix_stable_persistent_kernel(
             tl.broadcast_to(mask_j[None, :], (HC, BLOCK_J)), (HC * BLOCK_J,)
         )
         acc = tl.zeros((ROWS, HC * BLOCK_J), dtype=tl.float32)
-        for r0 in range(0, LOWRANK, BLOCK_R):
+        for r0 in tl.range(0, LOWRANK, BLOCK_R, num_stages=up_pipeline_stages):
             r = r0 + offs_r
             mask_r = r < LOWRANK
             a = tl.load(
@@ -338,7 +343,7 @@ def _device_sm_count(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
-def fused_hc_mix_sm89_ordered(x, w_down, w_up):
+def fused_hc_mix_sm89_ordered(x, w_down, w_up, *, block_j=32):
     """Launch the fixed-order Qwen4 HC geometry with one scratch allocation."""
     rows, width = x.shape
     hidden_size, lowrank = 2048, 256
@@ -355,7 +360,7 @@ def fused_hc_mix_sm89_ordered(x, w_down, w_up):
     _hc_mix_stable_persistent_kernel[(num_ctas,)](
         x, w_down, w_up, partials, partials, out, _get_counters(x.device),
         width, lowrank, hidden_size, rows, num_ctas, 0.25,
-        ROWS=rows_pad, HC=4, BLOCK_N=32, BLOCK_K=256, BLOCK_J=32, BLOCK_R=64,
+        ROWS=rows_pad, HC=4, BLOCK_N=32, BLOCK_K=256, BLOCK_J=block_j, BLOCK_R=64,
         SPLITS=splits, num_warps=8,
     )
     return out

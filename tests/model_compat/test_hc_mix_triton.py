@@ -50,3 +50,6 @@ def test_ada_ordered_hc_scratch_reuse_matches_disjoint_workspace(compat, target)
         expected = fused_hc_mix(inputs, w_down, w_up, 4, 2048, stable=True, stable_splits=32)
         actual = fused_hc_mix_sm89_ordered(inputs, w_down, w_up)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        if rows == 3:
+            tiled_up = fused_hc_mix_sm89_ordered(inputs, w_down, w_up, block_j=16)
+            assert torch.equal(tiled_up.view(torch.int16), expected.view(torch.int16))

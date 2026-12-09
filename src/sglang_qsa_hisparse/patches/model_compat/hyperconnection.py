@@ -31,7 +31,7 @@ from sglang_qsa_hisparse.patching import patch
 
 _HC_MIX = "sglang.kernels.ops.gemm.hc_mix"
 _GATED_RESIDUAL = "sglang.srt.layers.hyperconnection.GatedResidual"
-_ordered_decode_mix = ContextVar("qsa_ordered_decode_mix", default=False)
+_ordered_decode_mix = ContextVar("qsa_ordered_decode_mix_block_j", default=0)
 
 
 class ForkGatedResidual:
@@ -166,7 +166,7 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
             )
         return fork_hc_mix.fused_hc_mix_sm89_b1(hyper_input_normed, w_down, w_up)
     elif (
-        _ordered_decode_mix.get()
+        (block_j := _ordered_decode_mix.get())
         and (hc, hs) == (4, 2048)
         and hyper_input_normed.shape[-1] == 8192
         and w_down.shape == (256, 8192)
@@ -175,7 +175,10 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
         and fork_hc_mix.fused_hc_mix_supported(hyper_input_normed, w_down, w_up, stable=True)
     ):
         # One partial per original 256-wide K tile, accumulated in tile order.
-        return fork_hc_mix.fused_hc_mix_sm89_ordered(hyper_input_normed, w_down, w_up)
+        return fork_hc_mix.fused_hc_mix_sm89_ordered(
+            hyper_input_normed, w_down, w_up,
+            block_j=block_j if hyper_input_normed.shape[0] == 3 else 32,
+        )
     return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)
 
 
@@ -199,7 +202,14 @@ def _decode_hc_mix_scope(original, self, input_ids, positions, forward_batch, *a
         or not scope.target_model_active()
     ):
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
-    token = _ordered_decode_mix.set(True)
+    block_j = (
+        16
+        if mode.is_target_verify()
+        and forward_batch.batch_size == 1
+        and os.environ.get("SGLANG_QSA_TP1_VERIFY_HC_J16") == "1"
+        else 32
+    )
+    token = _ordered_decode_mix.set(block_j)
     try:
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     finally:
