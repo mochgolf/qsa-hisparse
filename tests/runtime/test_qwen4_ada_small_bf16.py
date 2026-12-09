@@ -135,3 +135,24 @@ def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
     torch.testing.assert_close(candidate, expected, atol=0, rtol=0)
     torch.testing.assert_close(states, snapshots, atol=0, rtol=0)
     torch.testing.assert_close(live, initial, atol=0, rtol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_verify_output_tiles_match_independent_native_gemvs():
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires Ada")
+    rng = torch.Generator(device="cuda").manual_seed(143)
+    weight = torch.randn((2048, 4096), device="cuda", generator=rng).bfloat16()
+    inputs = torch.randn((3, 4096), device="cuda", generator=rng).bfloat16()
+
+    def original(_method, layer, x, bias):
+        return torch.nn.functional.linear(x, layer.weight, bias)
+
+    scope = ada._verify_parity.set(True)
+    try:
+        value = ada._skinny_linear(original, None, SimpleNamespace(weight=weight), inputs)
+    finally:
+        ada._verify_parity.reset(scope)
+    reference = torch.cat([torch.nn.functional.linear(row, weight) for row in inputs.split(1)])
+    torch.testing.assert_close(value, reference, atol=0, rtol=0)

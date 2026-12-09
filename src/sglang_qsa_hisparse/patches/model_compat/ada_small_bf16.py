@@ -158,6 +158,21 @@ def _skinny_linear(original, self, layer, x, bias=None):
         and x.shape[0] == 3
         and x.dtype == layer.weight.dtype == torch.bfloat16
     ):
+        if (
+            bias is None
+            and layer.weight.shape == (2048, 4096)
+            and x.is_contiguous()
+            and layer.weight.is_contiguous()
+        ):
+            # Ada's strided-batch GEMV on 1024 output rows preserves the
+            # native one-token reduction for the GDN and QSA output weights.
+            # A smaller tile lets the three products reuse the weight in L2.
+            rows = x.unsqueeze(1)
+            tiles = [
+                torch.bmm(rows, weight.T.expand(3, -1, -1))
+                for weight in layer.weight.split(1024, dim=0)
+            ]
+            return torch.cat(tiles, dim=-1).squeeze(1)
         return torch.cat([original(self, layer, row, bias) for row in x.split(1)], dim=0)
     if _verify.get():
         out = _planned_projection(x, layer.weight, bias, _VERIFY_PLANS, verify=True)
