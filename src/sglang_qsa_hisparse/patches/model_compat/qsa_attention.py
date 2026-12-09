@@ -1175,17 +1175,50 @@ def _forward_paged_attention(
             )
         else:
             flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
-            output = flash_attn_varlen_func(
-                q=q,
-                k=packed_k,
-                v=packed_v,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=1,
-                max_seqlen_k=topk,
-                softmax_scale=layer.scaling,
-                causal=True,
-            )
+            mode = forward_batch.forward_mode
+            if (
+                os.environ.get("SGLANG_QSA_TP1_ORDERED_ATTENTION") == "1"
+                and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+                and metadata.is_cuda_graph
+                and forward_batch.batch_size == 1
+                and q.shape[1:] == (16, 256)
+                and packed_k.shape == packed_v.shape
+                and packed_k.shape[1:] == (2, 256)
+                and q.dtype == packed_k.dtype == packed_v.dtype == torch.bfloat16
+                and packed_k.is_contiguous()
+                and packed_v.is_contiguous()
+                and cu_seqlens_k.is_contiguous()
+                and get_parallel().tp_size == 1
+                and torch.cuda.get_device_capability(q.device) == (8, 9)
+                and flash_attn_varlen_func.__module__
+                == "sglang.kernels.ops.attention.flash_attention"
+                and (
+                    target_verify_uses_decode_math()
+                    or (
+                        self.qsa_hisparse is None
+                        and (mode.is_decode() or mode.is_draft_extend_v2())
+                    )
+                )
+            ):
+                from sglang_qsa_hisparse.kernels.ada_ordered_attention import (
+                    ordered_packed_attention,
+                )
+
+                output = ordered_packed_attention(
+                    q.contiguous(), packed_k, packed_v, cu_seqlens_k, topk, layer.scaling
+                )
+            else:
+                output = flash_attn_varlen_func(
+                    q=q,
+                    k=packed_k,
+                    v=packed_v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=1,
+                    max_seqlen_k=topk,
+                    softmax_scale=layer.scaling,
+                    causal=True,
+                )
     if self.qsa_hisparse is not None:
         self.qsa_hisparse.capture_decode(
             layer,
