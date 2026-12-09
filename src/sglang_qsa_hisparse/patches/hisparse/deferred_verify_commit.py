@@ -47,7 +47,7 @@ def _commit_accepted_after_scheduler_copy(result, scheduler, schedule_batch, bat
     if coordinator is not None and getattr(coordinator, "uses_qsa_hisparse_leases", False):
         adapter = coordinator.adapter
         if adapter.finish_verify_at_scheduler and adapter.pending_verify_host_commit is not None:
-            # The synchronous scheduler has already copied new_seq_lens to CPU.
+            # The scheduler has already materialized new_seq_lens on CPU.
             # The earlier pinned acceptance copy and event stay on the forward
             # stream, including the existing check of the accepted prefix.
             with adapter.graph_replay_scope():

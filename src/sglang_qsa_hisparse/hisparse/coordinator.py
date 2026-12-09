@@ -58,6 +58,8 @@ class QSAHiSparseCoordinator:
         return bool(self.ack_staging_queue)
 
     def collect_ready_reqs(self):
+        if not self.ack_staging_queue and self.tp_group is not None and self.tp_group.size() == 1:
+            return []
         # An empty local queue must still rendezvous: the peer may have an item.
         total = torch.tensor(len(self.ack_staging_queue), dtype=torch.int64)
         torch.distributed.all_reduce(total, group=self.tp_group)

@@ -221,6 +221,24 @@
       ],
       "attach": []
     },
+    "D14": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.managers.scheduler.Scheduler._forward_isolation",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify",
+          "hook_type": "after"
+        },
+        {
+          "target": "sglang.srt.managers.utils.GenerationBatchResult.copy_to_cpu",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [

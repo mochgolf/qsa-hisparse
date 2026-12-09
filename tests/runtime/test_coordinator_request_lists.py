@@ -18,6 +18,18 @@ class Request:
         self.kv = SimpleNamespace(holds_kv=True)
 
 
+def test_empty_single_rank_staging_skips_collective(monkeypatch):
+    def unexpected_collective(*args, **kwargs):
+        pytest.fail("One rank has no peer staging queue")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", unexpected_collective)
+    coordinator = QSAHiSparseCoordinator(
+        SimpleNamespace(max_requests=2, mode="p2-offload", real=torch.ones(1)),
+        SimpleNamespace(size=lambda: 1),
+    )
+    assert coordinator.collect_ready_reqs() == []
+
+
 def test_scheduler_and_row_observer_include_real_qsa_staging(monkeypatch):
     monkeypatch.delenv("SGLANG_QSA_P2_VALIDATE_INITIAL_PAIR", raising=False)
     monkeypatch.setenv("SGLANG_ENABLE_RUNNING_REQS_CHECK", "1")

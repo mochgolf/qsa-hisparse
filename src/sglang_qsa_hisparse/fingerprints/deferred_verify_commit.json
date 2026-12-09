@@ -1,4 +1,31 @@
 {
+  "sglang.srt.managers.scheduler.Scheduler._forward_isolation": {
+    "def_line": 4880,
+    "file": "sglang/srt/managers/scheduler.py",
+    "first_line": 4879,
+    "kind": "function",
+    "module_sha256": "8e054141ee63a6572919be3a07e227d41d8693ddbbdc7c2f713652051b50ba59",
+    "qualname": "Scheduler._forward_isolation",
+    "sha256": "2b43e51c76954e16f1e5bf24e52902fc7eac3350387d79e9297c2826dd8109b2"
+  },
+  "sglang.srt.managers.scheduler.Scheduler.run_batch": {
+    "def_line": 4924,
+    "file": "sglang/srt/managers/scheduler.py",
+    "first_line": 4923,
+    "kind": "function",
+    "module_sha256": "8e054141ee63a6572919be3a07e227d41d8693ddbbdc7c2f713652051b50ba59",
+    "qualname": "Scheduler.run_batch",
+    "sha256": "fa9398a6c5f3414c185f851e13d808ed45ed38ec6bee5b1702a1bb1b4c9a1083"
+  },
+  "sglang.srt.managers.utils.GenerationBatchResult.copy_to_cpu": {
+    "def_line": 182,
+    "file": "sglang/srt/managers/utils.py",
+    "first_line": 181,
+    "kind": "function",
+    "module_sha256": "23321e54ff6fe4009b00200df530eff218dc8c8190a2b186d50964df1da882c2",
+    "qualname": "GenerationBatchResult.copy_to_cpu",
+    "sha256": "793defc4d3de8b3610de177459d32432567c0a23c60c7d6bf645a3b05d858799"
+  },
   "sglang.srt.speculative.eagle_post_verify_graphs.EaglePostVerifyGraphs.run": {
     "def_line": 54,
     "file": "sglang/srt/speculative/eagle_post_verify_graphs.py",
@@ -25,5 +52,23 @@
     "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
     "qualname": "EAGLEWorkerV2.forward_batch_generation",
     "sha256": "ad7256965866ebe675fe71682f70bcefc4a303249a831e6ff5ac5ff1fe9fdb90"
+  },
+  "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify": {
+    "def_line": 2049,
+    "file": "sglang/srt/speculative/eagle_worker_v2.py",
+    "first_line": 2049,
+    "kind": "function",
+    "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
+    "qualname": "EAGLEWorkerV2.verify",
+    "sha256": "98efe6977cdd96a4d70f05ed95fb0a4a256f17ace4012accce46cfaf6fc3e97b"
+  },
+  "sglang.srt.utils.common.async_d2h": {
+    "def_line": 608,
+    "file": "sglang/srt/utils/common.py",
+    "first_line": 608,
+    "kind": "function",
+    "module_sha256": "34dc280f0679c8355bbc6f0621c0ca0476c469c4bf98c9c8544c00bf54f10e54",
+    "qualname": "async_d2h",
+    "sha256": "7dd4d4aa40d0f5af1d59c764914a5f00884523d88ade5ffe228abeb46e8384d2"
   }
 }

@@ -76,6 +76,7 @@ class _RequestCache(QSAHiSparseSingleRequest):
                 ring_v.zero_()
         self.handoff_event = None
         self.verify_done = None
+        self.draft_tail_done = None
 
     def make_state(self):
         self.adapter.slots.require(self.lease, "copying")
@@ -2177,6 +2178,8 @@ class QSAHiSparseRuntime:
             events.append(state.verify_done)
         if state.handoff_event is not None:
             events.append(state.handoff_event)
+        if state.draft_tail_done is not None:
+            events.append(state.draft_tail_done)
         self.slots.drain(state.lease, terminal, events)
         self.record(
             "release_drained",
