@@ -126,50 +126,59 @@ def _decode_order_projection(
 
 @triton.jit
 def _decode_order_wide_projection(
-    X, W, Out, N: tl.constexpr, K: tl.constexpr, M: tl.constexpr, BM: tl.constexpr,
-    ROWS: tl.constexpr, WIDTH: tl.constexpr, UNROLL: tl.constexpr,
-    GDN_LAYOUT: tl.constexpr,
+    X, W, Out, N: tl.constexpr, K: tl.constexpr, M: tl.constexpr,
+    ROWS: tl.constexpr, WIDTH: tl.constexpr, UNROLL: tl.constexpr, GDN: tl.constexpr,
 ):
     cols = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    vectors = tl.arange(0, BM)
     lane = tl.arange(0, WIDTH)
-    acc = tl.zeros((BM, ROWS, WIDTH), tl.float32)
+    accum0 = tl.zeros((ROWS, WIDTH), tl.float32)
+    accum1 = tl.zeros((ROWS, WIDTH), tl.float32)
+    accum2 = tl.zeros((ROWS, WIDTH), tl.float32)
+    accum3 = tl.zeros((ROWS, WIDTH), tl.float32)
+    accum4 = tl.zeros((ROWS, WIDTH), tl.float32)
     for stripe in tl.range(K // WIDTH, loop_unroll_factor=UNROLL):
         depth = stripe * WIDTH + lane
-        weights = tl.load(W + cols[:, None] * K + depth[None, :],
-                          eviction_policy="evict_first").to(tl.float32)
-        inputs = tl.load(X + vectors[:, None] * K + depth[None, :],
-                         vectors[:, None] < M, 0, eviction_policy="evict_last").to(tl.float32)
-        acc = tl.fma(weights[None, :, :], inputs[:, None, :], acc)
+        weight = tl.load(W + cols[:, None] * K + depth[None, :],
+                         eviction_policy="evict_first").to(tl.float32)
+        x0 = tl.load(X + depth, eviction_policy="evict_last").to(tl.float32)
+        x1 = tl.load(X + K + depth, eviction_policy="evict_last").to(tl.float32)
+        x2 = tl.load(X + 2 * K + depth, eviction_policy="evict_last").to(tl.float32)
+        x3 = tl.load(X + 3 * K + depth, eviction_policy="evict_last").to(tl.float32)
+        accum0 = tl.fma(weight, x0[None, :], accum0)
+        accum1 = tl.fma(weight, x1[None, :], accum1)
+        accum2 = tl.fma(weight, x2[None, :], accum2)
+        accum3 = tl.fma(weight, x3[None, :], accum3)
+        if M == 5:
+            x4 = tl.load(X + 4 * K + depth, eviction_policy="evict_last").to(tl.float32)
+            accum4 = tl.fma(weight, x4[None, :], accum4)
 
-    values = _sum_decode_lanes(tl.reshape(acc, (BM * ROWS, WIDTH)), BM * ROWS, WIDTH)
-    if GDN_LAYOUT:
+    if GDN:
         first_col = tl.program_id(0) * ROWS
         if first_col < 8192:
-            offsets = cols
-            stride = 8192
+            offsets, stride = cols, 8192
         elif first_col < 12288:
-            offsets = M * 8192 + cols - 8192
-            stride = 4096
+            offsets, stride = cols + (M - 1) * 8192, 4096
         elif first_col < 12320:
-            offsets = M * 12288 + cols - 12288
-            stride = 32
+            offsets, stride = cols + (M - 1) * 12288, 32
         else:
-            offsets = M * 12320 + cols - 12320
-            stride = 32
+            offsets, stride = cols + (M - 1) * 12320, 32
     else:
-        offsets = cols
-        stride = N
-    tl.store(Out + vectors[:, None] * stride + offsets[None, :],
-             tl.reshape(values, (BM, ROWS)), vectors[:, None] < M)
+        offsets, stride = cols, N
+    tl.store(Out + offsets, _sum_decode_lanes(accum0, ROWS, WIDTH))
+    tl.store(Out + offsets + stride, _sum_decode_lanes(accum1, ROWS, WIDTH))
+    tl.store(Out + offsets + 2 * stride, _sum_decode_lanes(accum2, ROWS, WIDTH))
+    tl.store(Out + offsets + 3 * stride, _sum_decode_lanes(accum3, ROWS, WIDTH))
+    if M == 5:
+        tl.store(Out + offsets + 4 * stride, _sum_decode_lanes(accum4, ROWS, WIDTH))
 
 
 def _wide_projection(x, weight, output, *, width, unroll, gdn_layout=False):
     n, k = weight.shape
     m = x.shape[0]
     rows = 32 // width
+    unroll = 4 if n == 248320 else min(unroll, 8)
     _decode_order_wide_projection[(n // rows,)](
-        x, weight, output, n, k, m, triton.next_power_of_2(m),
+        x, weight, output, n, k, m,
         rows, width, unroll, gdn_layout, num_warps=1,
     )
 
