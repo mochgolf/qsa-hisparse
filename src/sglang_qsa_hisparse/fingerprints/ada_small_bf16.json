@@ -1,4 +1,13 @@
 {
+  "sglang.kernels.ops.attention.triton_gdn_fused_proj.fused_qkvzba_split_reshape_cat_contiguous": {
+    "def_line": 272,
+    "file": "sglang/kernels/ops/attention/triton_gdn_fused_proj.py",
+    "first_line": 272,
+    "kind": "function",
+    "module_sha256": "22382b37aed859cba1f2bf056dd09d263c87a248203972c34aa3eec29898c911",
+    "qualname": "fused_qkvzba_split_reshape_cat_contiguous",
+    "sha256": "ffb71f6b2f5ff855c9048ab5a5b24b11d3201016696709269079071e7d8b5392"
+  },
   "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels.GPTQMarlinMoEKernel.apply": {
     "def_line": 313,
     "file": "sglang/srt/hardware_backend/gpu/quantization/gptq_kernels.py",
@@ -7,6 +16,15 @@
     "module_sha256": "4134148fcc97957eee13f0e3f4b0bd4ddaca52a5fd36ccc81e8b43c8242493a7",
     "qualname": "GPTQMarlinMoEKernel.apply",
     "sha256": "ed630967e9f0285b52101669dfd549b5e11317bd1216b133f6f59615028d0d26"
+  },
+  "sglang.srt.layers.dp_attention.is_dp_attention_enabled": {
+    "def_line": 498,
+    "file": "sglang/srt/layers/dp_attention.py",
+    "first_line": 498,
+    "kind": "function",
+    "module_sha256": "0986f25bb431dac381e07f2d4e7de7ae5285dd9b4f2ef90b9cdf85dba995b61f",
+    "qualname": "is_dp_attention_enabled",
+    "sha256": "360b3a70d453b54796551a58180b8d374a11a012f7b0c0adbc2b0f89ed18ae96"
   },
   "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin": {
     "def_line": 116,
@@ -34,6 +52,15 @@
     "module_sha256": "994f485a8c54e3d37f9bc3a9001b8d6c7b5c1a4e7473357669d7d10423920177",
     "qualname": "UnquantizedLinearMethod.apply",
     "sha256": "ec5645abbd546d5a10b2d19f07f65750ac5f05e0944c9dfb788d2e59c60713f5"
+  },
+  "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward": {
+    "def_line": 1000,
+    "file": "sglang/srt/models/qwen3_5.py",
+    "first_line": 1000,
+    "kind": "function",
+    "module_sha256": "6bcd4699cba9671f953be325eac21d82c99aae41cfdbe57be07443dfb9df068d",
+    "qualname": "Qwen3_5GatedDeltaNet.forward",
+    "sha256": "6dbef1e504c151ba11fb8ed9f39e1f9dc605971285274fe5ec5a6e20170930d1"
   },
   "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward": {
     "def_line": 2070,

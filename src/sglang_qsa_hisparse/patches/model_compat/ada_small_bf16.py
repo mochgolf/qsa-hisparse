@@ -4,12 +4,18 @@ import os
 from contextvars import ContextVar
 
 import torch
+from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod, UnquantizedLinearMethod
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels.ada_gdn_verify import packed_gdn_verify
-from sglang_qsa_hisparse.kernels.ada_small_bf16 import decode_order_bf16_projection, small_bf16_projection
+from sglang_qsa_hisparse.kernels.ada_small_bf16 import (
+    decode_order_bf16_projection,
+    decode_order_gdn_inputs,
+    small_bf16_projection,
+)
 from sglang_qsa_hisparse.patching import patch
 
 
@@ -221,6 +227,51 @@ def _gdn_input_projection(original, self, hidden_states):
             width = self._fused_in_proj_qkvz_width
             return out[:, :width], out[:, width:]
     return original(self, hidden_states)
+
+
+@patch(
+    "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D13",
+    depends=(
+        "sglang.kernels.ops.attention.triton_gdn_fused_proj.fused_qkvzba_split_reshape_cat_contiguous",
+        "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+    ),
+    reason="Emit the GDN verify projection in consumer layout with cache hints for streaming BF16 weights.",
+)
+def _gdn_verify_forward(original, self, hidden_states, forward_batch):
+    if (
+        not target_verify_uses_decode_math()
+        or not forward_batch.forward_mode.is_target_verify()
+        or os.environ.get("SGLANG_QSA_TP1_GDN_INPUT_EPILOGUE") != "1"
+        or envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
+        or is_dp_attention_enabled()
+    ):
+        return original(self, hidden_states, forward_batch)
+
+    weight = self._fused_in_proj_weight
+    if (
+        self.attn_tp_size != 1
+        or (self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim) != (16, 32, 128, 128)
+        or self._fused_in_proj_qkvz_width != 12288
+        or weight is None
+        or weight.shape != (12352, 2048)
+        or hidden_states.shape != (3, 2048)
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != hidden_states.dtype
+        or weight.device != hidden_states.device
+        or not hidden_states.is_contiguous()
+        or not weight.is_contiguous()
+        or type(self.out_proj.quant_method) is not UnquantizedLinearMethod
+    ):
+        return original(self, hidden_states, forward_batch)
+
+    mixed_qkv, z, b, a = decode_order_gdn_inputs(hidden_states, weight)
+    core = self.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
+    gated = self.norm(core.reshape(-1, 128), z.reshape(-1, 128))
+    output, _ = self.out_proj(gated.reshape(3, 4096))
+    return output
 
 
 @patch(

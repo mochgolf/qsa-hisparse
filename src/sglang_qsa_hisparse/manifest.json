@@ -211,6 +211,16 @@
       ],
       "attach": []
     },
+    "D13": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [

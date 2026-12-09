@@ -72,10 +72,35 @@ def _sum_decode_lanes(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
 
 
 @triton.jit
+def _store_gdn_projection(out, cols, acc0, acc1, acc2, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    # All outputs for a field are contiguous. Adjacent columns in one CTA
+    # belong to the same field.
+    first_col = tl.program_id(0) * ROWS
+    if first_col < 8192:
+        start = cols
+        stride = 8192
+    elif first_col < 12288:
+        start = 3 * 8192 + cols - 8192
+        stride = 4096
+    elif first_col < 12320:
+        start = 3 * 12288 + cols - 12288
+        stride = 32
+    else:
+        start = 3 * 12320 + cols - 12320
+        stride = 32
+    tl.store(out + start, _sum_decode_lanes(acc0, ROWS, WIDTH))
+    tl.store(out + start + stride, _sum_decode_lanes(acc1, ROWS, WIDTH))
+    tl.store(out + start + 2 * stride, _sum_decode_lanes(acc2, ROWS, WIDTH))
+
+
+@triton.jit
 def _decode_order_projection(
     x, weight, out, N: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr,
-    WIDTH: tl.constexpr, UNROLL: tl.constexpr,
+    WIDTH: tl.constexpr, UNROLL: tl.constexpr, GDN_LAYOUT: tl.constexpr = False,
 ):
+    # GDN streams a 48.25 MiB weight per layer and repeatedly reads 12 KiB of activations.
+    W_EVICTION: tl.constexpr = "evict_first" if GDN_LAYOUT else ""
+    X_EVICTION: tl.constexpr = "evict_last" if GDN_LAYOUT else ""
     cols = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     lane = tl.arange(0, WIDTH)
     acc0 = tl.zeros((ROWS, WIDTH), tl.float32)
@@ -83,16 +108,19 @@ def _decode_order_projection(
     acc2 = tl.zeros((ROWS, WIDTH), tl.float32)
     for stripe in tl.range(K // WIDTH, loop_unroll_factor=UNROLL):
         depth = stripe * WIDTH + lane
-        w = tl.load(weight + cols[:, None] * K + depth[None, :]).to(tl.float32)
-        x0 = tl.load(x + depth).to(tl.float32)
-        x1 = tl.load(x + K + depth).to(tl.float32)
-        x2 = tl.load(x + 2 * K + depth).to(tl.float32)
+        w = tl.load(weight + cols[:, None] * K + depth[None, :], eviction_policy=W_EVICTION).to(tl.float32)
+        x0 = tl.load(x + depth, eviction_policy=X_EVICTION).to(tl.float32)
+        x1 = tl.load(x + K + depth, eviction_policy=X_EVICTION).to(tl.float32)
+        x2 = tl.load(x + 2 * K + depth, eviction_policy=X_EVICTION).to(tl.float32)
         acc0 = tl.fma(w, x0[None, :], acc0)
         acc1 = tl.fma(w, x1[None, :], acc1)
         acc2 = tl.fma(w, x2[None, :], acc2)
-    tl.store(out + cols, _sum_decode_lanes(acc0, ROWS, WIDTH))
-    tl.store(out + N + cols, _sum_decode_lanes(acc1, ROWS, WIDTH))
-    tl.store(out + 2 * N + cols, _sum_decode_lanes(acc2, ROWS, WIDTH))
+    if GDN_LAYOUT:
+        _store_gdn_projection(out, cols, acc0, acc1, acc2, ROWS, WIDTH)
+    else:
+        tl.store(out + cols, _sum_decode_lanes(acc0, ROWS, WIDTH))
+        tl.store(out + N + cols, _sum_decode_lanes(acc1, ROWS, WIDTH))
+        tl.store(out + 2 * N + cols, _sum_decode_lanes(acc2, ROWS, WIDTH))
 
 
 def decode_order_bf16_projection(x, weight, *, width=16, unroll=8):
@@ -104,3 +132,14 @@ def decode_order_bf16_projection(x, weight, *, width=16, unroll=8):
         x, weight, out, n, k, rows_per_warp, width, unroll, num_warps=1,
     )
     return out
+
+
+def decode_order_gdn_inputs(x, weight):
+    """Write QKV, Z, B and A for three TP1 GDN rows in consumer layout."""
+    n, k = weight.shape
+    out = x.new_empty(3 * n)
+    _decode_order_projection[(n // 2,)](
+        x, weight, out, n, k, 2, 16, 8, GDN_LAYOUT=True, num_warps=1,
+    )
+    qkv, z, b, a = out.split((3 * 8192, 3 * 4096, 3 * 32, 3 * 32))
+    return qkv.view(3, 8192), z.view(3, 32, 128), b.view(3, 32), a.view(3, 32)

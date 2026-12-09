@@ -47,6 +47,41 @@ def test_verify_projection_is_scoped_to_the_tp1_target(monkeypatch, mode, tp_siz
     assert not ada._verify.get()
 
 
+@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.DECODE])
+def test_gdn_verify_forward_uses_original_for_other_modes(monkeypatch, mode):
+    monkeypatch.setenv("SGLANG_QSA_TP1_GDN_INPUT_EPILOGUE", "1")
+    batch = SimpleNamespace(forward_mode=mode)
+    scope = ada._verify_parity.set(True)
+    try:
+        result = ada._gdn_verify_forward(lambda *_a: "original", None, None, batch)
+    finally:
+        ada._verify_parity.reset(scope)
+    assert result == "original"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdn_input_epilogue_matches_native_single_row_gemvs_and_unpack():
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires Ada")
+    rng = torch.Generator(device="cuda").manual_seed(913)
+    weight = torch.randn((12352, 2048), device="cuda", generator=rng).bfloat16()
+    inputs = torch.randn((3, 2048), device="cuda", generator=rng).bfloat16()
+    expected = torch.cat([bf16_gemm_dispatch(row, weight, None) for row in inputs.split(1)])
+    expected = fused_qkvzba_split_reshape_cat_contiguous(
+        expected[:, :12288], expected[:, 12288:], 16, 32, 128, 128,
+    )
+    for actual, reference in zip(ada.decode_order_gdn_inputs(inputs, weight), expected, strict=True):
+        assert actual.shape == reference.shape
+        assert actual.is_contiguous()
+        assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("shape", sorted(ada._PLANS))
