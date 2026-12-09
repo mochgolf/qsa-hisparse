@@ -498,6 +498,10 @@ class QSAHiSparseRuntime:
                 verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
                 hot_blocks=int(hot_blocks) if hot_blocks is not None else None,
+                fifo=(
+                    self.geometry.tp_size == 1
+                    and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_FIFO") == "1"
+                ),
             )
             self.verify_commit = PackedVerifyCommit(
                 self.full,
