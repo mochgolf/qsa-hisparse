@@ -935,8 +935,7 @@ class ForkQwen4ExpForConditionalGeneration:
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
-        if os.environ.get("SGLANG_QSA_SM89_B1_PACKED_HC") == "1":
-            _pack_ada_hc_weights(self)
+        _pack_ada_hc_weights(self)
         if os.environ.get("SGLANG_QSA_SM89_B1_FUSED_ROUTER") == "1":
             _prepare_ada_routers(self)
         return loaded_params
@@ -1175,13 +1174,26 @@ def _ada_route_experts(self, hidden_states, *, defer_finalize=False):
 
 
 def _pack_ada_hc_weights(model):
+    pack_single_row = (
+        os.environ.get("SGLANG_QSA_SM89_B1_PACKED_HC") == "1"
+        and os.environ.get("SGLANG_QSA_SM89_B1_HC_MIX") == "1"
+        and not _stable_hc()
+    )
+    pack_verify = (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and os.environ.get("SGLANG_QSA_TP1_VERIFY_HC_PACKED_DOWN") == "1"
+    )
     if (
-        os.environ.get("SGLANG_QSA_SM89_B1_HC_MIX") != "1"
+        not (pack_single_row or pack_verify)
         or not torch.cuda.is_available()
         or torch.cuda.get_device_capability() != (8, 9)
         or get_parallel().tp_size != 1
-        or _stable_hc()
     ):
+        return
+    pack_verify = pack_verify and (
+        torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count == 128
+    )
+    if not (pack_single_row or pack_verify):
         return
 
     from sglang.srt.layers.hyperconnection import GatedResidual
@@ -1198,6 +1210,10 @@ def _pack_ada_hc_weights(model):
             and down.is_cuda and up.is_cuda
             and down.is_contiguous() and up.is_contiguous()
         ):
-            down._qsa_packed_bf16 = pack_bf16_weight(down)
-            up._qsa_packed_bf16 = pack_bf16_weight(up)
+            packed_down = pack_bf16_weight(down)
+            if pack_single_row:
+                down._qsa_packed_bf16 = packed_down
+                up._qsa_packed_bf16 = pack_bf16_weight(up)
+            if pack_verify:
+                down._qsa_ordered_hc_packed_down = packed_down
             module._derived_weight_cache_error = ADA_DERIVED_WEIGHTS

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix
+from sglang_qsa_hisparse.kernels.ada_packed_bf16 import pack_bf16_weight
 from sglang_qsa_hisparse.kernels.hc_mix import fused_hc_mix_sm89_ordered
 
 HC_COUNT = 4
@@ -53,3 +54,7 @@ def test_ada_ordered_hc_scratch_reuse_matches_disjoint_workspace(compat, target)
         if rows == 3:
             tiled_up = fused_hc_mix_sm89_ordered(inputs, w_down, w_up, block_j=16)
             assert torch.equal(tiled_up.view(torch.int16), expected.view(torch.int16))
+            packed = fused_hc_mix_sm89_ordered(
+                inputs, w_down, w_up, block_j=16, packed_down=pack_bf16_weight(w_down)
+            )
+            assert torch.equal(packed.view(torch.int16), expected.view(torch.int16))
