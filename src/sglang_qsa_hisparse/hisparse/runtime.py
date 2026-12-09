@@ -486,6 +486,10 @@ class QSAHiSparseRuntime:
             )
             self.verify_ring_start = self.slots.page_size + self.slots.staging_tokens
             self.verify_proposal_start = self.verify_ring_start + 5 * self.max_requests
+            hot_blocks = (
+                os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_BLOCKS")
+                if self.geometry.tp_size == 1 else None
+            )
             self.verify_cache = PackedVerifyCache(
                 self.host_slabs,
                 self.device,
@@ -493,6 +497,7 @@ class QSAHiSparseRuntime:
                 head_dim=self.geometry.head_dim,
                 verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
+                hot_blocks=int(hot_blocks) if hot_blocks is not None else None,
             )
             self.verify_commit = PackedVerifyCommit(
                 self.full,

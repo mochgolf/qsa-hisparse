@@ -16,8 +16,8 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("width", [2, 3])
-def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
+@pytest.mark.parametrize(("width", "hot_blocks"), [(2, None), (3, None), (3, 8192)])
+def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width, hot_blocks):
     device = torch.device("cuda", torch.cuda.current_device())
     head_dim, record_bytes = 256, 2048
     host = torch.empty((2, 1, 2048, record_bytes), dtype=torch.uint8, pin_memory=True)
@@ -45,7 +45,8 @@ def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
     compact = torch.zeros((2, 2 * width * 2052, 1, head_dim), device=device, dtype=torch.uint8)
     table = torch.zeros((2 * width, 8192), device=device, dtype=torch.int32)
     cache = PackedVerifyCache(
-        host, "cuda", heads=1, head_dim=head_dim, verify_width=width, refetch_stats=True
+        host, "cuda", heads=1, head_dim=head_dim, verify_width=width, refetch_stats=True,
+        hot_blocks=hot_blocks,
     )
 
     def gather():

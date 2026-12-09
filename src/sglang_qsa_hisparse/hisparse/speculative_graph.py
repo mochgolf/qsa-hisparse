@@ -359,6 +359,7 @@ class PackedVerifyCache:
         heads: local KV-head count in each raw token row.
         head_dim: per-head dimension. The row byte count must be 8-byte aligned.
         verify_width: fixed number of target query rows per request.
+        hot_blocks: packed C4 slots per layer and lease.
         refetch_stats: allocate ``miss_bytes[layer, lease]`` device counters.
 
     ``gather`` takes one committed length and physical lease slot per request.
@@ -378,6 +379,7 @@ class PackedVerifyCache:
         head_dim: int,
         verify_width: int = 2,
         refetch_stats: bool = False,
+        hot_blocks: int | None = None,
     ):
         if (
             host_slabs.device.type != "cpu"
@@ -406,7 +408,7 @@ class PackedVerifyCache:
         if self.device.type == "cuda" and not host_slabs.is_pinned():
             raise ValueError("CUDA UVA reads require pinned host_slabs")
 
-        self.hot_blocks = _HOT_BLOCKS
+        self.hot_blocks = _HOT_BLOCKS if hot_blocks is None else hot_blocks
         self.row_words = self.row_bytes // 8
         self.item_words = self.item_bytes // 8
         self.verify_width = verify_width
