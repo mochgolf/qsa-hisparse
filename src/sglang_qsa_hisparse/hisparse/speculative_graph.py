@@ -87,6 +87,7 @@ def _resolve_verify_kernel(
     ITEM_BYTES: tl.constexpr,
     TRACK_STATS: tl.constexpr,
     FIFO: tl.constexpr,
+    DIRECT: tl.constexpr,
 ):
     """Plan one request's unique old C4 blocks and protect the current hits."""
     g = tl.program_id(0)
@@ -128,6 +129,27 @@ def _resolve_verify_kernel(
     selected_tail = in_tail & (tail_pos >= 0) & (tail_pos < complete_end)
     selected = selected_block | selected_tail
     block_id = tl.where(selected_tail, tail_pos // CR, pos // CR)
+    if DIRECT:
+        # Every host block has its own device slot. Only the first miss for
+        # each block reserves a copy, even when several verify rows select it.
+        block = tl.where(selected, block_id, 0).to(tl.int32)
+        cached = tl.load(BlkSlot + lease * MAXB + block, mask=selected, other=0)
+        miss = selected & (cached < 0)
+        step = tl.load(Step + lease) + 1
+        tl.store(Step + lease, step)
+        stamp = tl.atomic_xchg(Mark + lease * HOT + block, step, mask=miss, sem="relaxed")
+        first = miss & (stamp != step)
+        count = first.to(tl.int32)
+        rank = tl.cumsum(count, axis=0) - count
+        tl.store(BlkSlot + lease * MAXB + block, block, mask=first)
+        tl.store(PlanSrc + g * BLOCK_U + rank, block, mask=first)
+        tl.store(PlanDst + g * BLOCK_U + rank, block, mask=first)
+        n_miss = tl.sum(count, axis=0)
+        tl.store(PlanN + g, n_miss)
+        if TRACK_STATS:
+            tl.store(MissBytes + lease, n_miss.to(tl.int64) * ITEM_BYTES)
+        return
+
     sorted_blocks = tl.sort(tl.where(selected, block_id.to(tl.int32), _BIG))
     tl.store(Uniq + g * BLOCK_U + u, sorted_blocks)
     tl.debug_barrier()
@@ -631,6 +653,7 @@ class PackedVerifyCache:
             ITEM_BYTES=self.item_bytes,
             TRACK_STATS=track_stats,
             FIFO=self.fifo,
+            DIRECT=self.fifo and self.hot_blocks >= self.num_blocks,
             num_warps=8,
         )
 

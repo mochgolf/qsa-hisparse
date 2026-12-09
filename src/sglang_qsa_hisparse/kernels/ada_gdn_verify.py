@@ -88,7 +88,9 @@ def packed_gdn_verify(
 
     _, steps, heads, width = q.shape
     value_heads = v.shape[2]
-    block = 32
+    # Smaller V tiles retain the same ordered K reductions and give the
+    # independent state rows enough CTAs to hide snapshot store latency.
+    block = 4
     out = q.new_empty(v.shape)
     _packed_verify_chain[(width // block, value_heads)](
         q, k, v, a, b, A_log, dt_bias, ssm_states, cache_indices,
