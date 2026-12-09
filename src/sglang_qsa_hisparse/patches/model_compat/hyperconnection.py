@@ -199,10 +199,11 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
     reason="Select the fixed-order HC down projection in Ada TP1 P2 decode and speculative steps.",
 )
 def _decode_hc_mix_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
+    if os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload":
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     mode = forward_batch.forward_mode
     if (
-        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
-        or not (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
+        not (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
         or not input_ids.is_cuda
         or get_parallel().tp_size != 1
         or torch.compiler.is_compiling()

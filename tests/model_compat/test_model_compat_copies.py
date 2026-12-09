@@ -19,6 +19,7 @@ import os
 import subprocess
 import types
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 import torch
@@ -45,6 +46,48 @@ QWEN4_EXP = "sglang/srt/models/qwen4_exp.py"
 HC_MIX = "sglang/kernels/ops/gemm/hc_mix.py"
 SPARSE_ATTN = "sglang/srt/layers/attention/qsa/sparse_attn.py"
 QSA_KERNEL = "sglang/srt/layers/attention/qsa/kernel.py"
+
+HC_DENSE_DOWN = """\
+    for tile in range(pid, n_blocks * SPLITS, num_ctas):
+        nb = tile % n_blocks
+        split_id = tile // n_blocks
+        n = nb * BLOCK_N + offs_n
+        mask_n = n < LOWRANK
+        partial = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+        for part in range(0, tl.cdiv(k_chunks, SPLITS)):
+            kc = split_id + part * SPLITS
+            k = kc * BLOCK_K + offs_k
+            mask_k = k < K
+            xt = tl.load(
+                x_ptr + offs_m[:, None] * K + k[None, :],
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            w = tl.load(
+                w_down_ptr + n[:, None] * K + k[None, :],
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            partial = tl.dot(xt, tl.trans(w), partial)
+        tl.store(
+            partial_ptr
+            + split_id * (ROWS * LOWRANK)
+            + offs_m[:, None] * LOWRANK
+            + n[None, :],
+            partial,
+            mask=mask_n[None, :],
+        )
+"""
+
+HC_PACKED_SWITCH = """\
+    if PACKED_DOWN:
+        _hc_mix_ordered_down_packed(
+            x_ptr, w_down_ptr, packed_delta_ptr, packed_minimum_ptr, packed_lookup_ptr,
+            packed_fallback_ptr, partial_ptr, pid, offs_m, mask_m, ROWS, BLOCK_K, SPLITS,
+        )
+    else:
+"""
+
 
 # (plugin module, plugin qualname, reference file, reference qualname,
 #  reference sha256,
@@ -121,7 +164,35 @@ COPIES = [
         HC_MIX,
         "_hc_mix_stable_persistent_kernel",
         "6a37dfda42edd7bb6a460409391280a5ba5490f5b00e3f27b64f0918b4353758",
-        [],
+        [
+            (
+                "    SPLITS: tl.constexpr,\n"
+                "):\n",
+                "    SPLITS: tl.constexpr,\n"
+                "    packed_delta_ptr=None,\n"
+                "    packed_minimum_ptr=None,\n"
+                "    packed_lookup_ptr=None,\n"
+                "    packed_fallback_ptr=None,\n"
+                "    PACKED_DOWN: tl.constexpr = False,\n"
+                "):\n",
+            ),
+            (HC_DENSE_DOWN, HC_PACKED_SWITCH + indent(HC_DENSE_DOWN, "    ")),
+            (
+                "    offs_g = tl.arange(0, HC)\n"
+                "    j_blocks = tl.cdiv(HS, BLOCK_J)\n",
+                "    offs_g = tl.arange(0, HC)\n"
+                "    up_pipeline_stages: tl.constexpr = 2 if BLOCK_J == 16 else None\n"
+                "    if BLOCK_J == 16:\n"
+                "        # J16 stores the lower shuffle pair. Swap the pairs so that it\n"
+                "        # contracts the same two products into FMAs as the J32 epilogue.\n"
+                "        offs_g = offs_g ^ 2\n"
+                "    j_blocks = tl.cdiv(HS, BLOCK_J)\n",
+            ),
+            (
+                "        for r0 in range(0, LOWRANK, BLOCK_R):\n",
+                "        for r0 in tl.range(0, LOWRANK, BLOCK_R, num_stages=up_pipeline_stages):\n",
+            ),
+        ],
     ),
     (
         hc_mix,
