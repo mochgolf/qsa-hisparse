@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from sglang_qsa_hisparse.kernels.qsa_draft_inputs import copy_tp1_draft_inputs
+from sglang_qsa_hisparse.kernels.qsa_draft_inputs import DraftInputCopies
 
 
 @pytest.mark.gpu
@@ -32,7 +32,8 @@ def test_draft_input_copy_preserves_casts_bits_and_padded_rows(mrope):
         dsts.append(buffers[-1][:, :1])
 
     expected = [src.to(dst.dtype) for src, dst in zip(srcs, dsts, strict=True)]
-    assert copy_tp1_draft_inputs(dsts, srcs)
+    copies = DraftInputCopies(buffers)
+    assert copies.copy(dsts, srcs)
     for dst, ref in zip(dsts, expected, strict=True):
         assert torch.equal(dst, ref)
     for buf, src in zip(buffers[:6], srcs[:6], strict=True):
@@ -41,6 +42,17 @@ def test_draft_input_copy_preserves_casts_bits_and_padded_rows(mrope):
         assert torch.all(buffers[-1][:, 1] == -1)
     assert torch.signbit(dsts[3]).item()
 
+    updated = list(srcs)
+    updated[2] = torch.full_like(srcs[2], 2048)
+    assert copies.copy(dsts, updated)
+    assert dsts[2].item() == 2048
+
     aliased = list(srcs)
     aliased[2] = dsts[0]
-    assert not copy_tp1_draft_inputs(dsts, aliased)
+    assert not copies.copy(dsts, aliased)
+
+    replacement = list(dsts)
+    replacement[2] = torch.full_like(dsts[2], -1)
+    assert copies.copy(replacement, srcs)
+    assert replacement[2].item() == 127748
+    assert dsts[2].item() == 2048

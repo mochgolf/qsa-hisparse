@@ -8,6 +8,15 @@
     "qualname": "try_small_copy",
     "sha256": "385ba53a1b7596fcfe87540d83704a5ce6e474832e83f16f3a5abe5713e9e82b"
   },
+  "sglang.kernels.ops.memory.small_field_copy.SmallFieldCopyPlan.__call__": {
+    "def_line": 131,
+    "file": "sglang/kernels/ops/memory/small_field_copy.py",
+    "first_line": 131,
+    "kind": "function",
+    "module_sha256": "0dfc75b21b2c9b8cfcde8aba94c6c32cc058853a5c7b71c16ad989ae0a6e09cb",
+    "qualname": "SmallFieldCopyPlan.__call__",
+    "sha256": "1ef4dbadbce8dbab59cbdcdb8aeb4e91959fafe6631afea0b6fd2cbf93090fad"
+  },
   "sglang.srt.model_executor.runner_utils.buffers._grouped_foreach_copy_": {
     "def_line": 40,
     "file": "sglang/srt/model_executor/runner_utils/buffers.py",
