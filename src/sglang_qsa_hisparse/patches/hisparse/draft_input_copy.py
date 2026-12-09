@@ -30,14 +30,14 @@ def _scope_draft_copy(original, self, forward_batch):
         or not forward_batch.forward_mode.is_decode()
         or not self.disable_padding
         or self.captured_req_width != 1
-        or self.speculative_num_steps != 2
+        or self.speculative_num_steps not in (2, 3, 4)
         or get_parallel().tp_size != 1
     ):
         return original(self, forward_batch)
 
     plans = getattr(self, "_qsa_draft_input_copies", None)
     if plans is None or plans.buffers is not self.buffers:
-        plans = self._qsa_draft_input_copies = DraftInputCopies(self.buffers)
+        plans = self._qsa_draft_input_copies = DraftInputCopies(self.buffers, self.speculative_num_steps)
     token = _draft_copy.set(plans)
     try:
         return original(self, forward_batch)

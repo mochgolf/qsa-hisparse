@@ -325,6 +325,23 @@ def _gdn_recurrence(
     reason="Use the native one-row logit arithmetic for the full target vocabulary.",
 )
 def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None, *, out=None):
+    draft_head = getattr(lm_head, "_qsa_int8_draft_head", None)
+    if (
+        draft_head is not None
+        and embedding_bias is None
+        and hidden_states.ndim == 2
+        and 1 <= hidden_states.shape[0] <= 5
+        and hidden_states.shape[1] == 2048
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.device == draft_head[0].device
+        and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+        and self.rl_on_policy_target is None
+    ):
+        from sglang_qsa_hisparse.kernels.ada_draft_head import project_draft_head
+
+        return project_draft_head(hidden_states, *draft_head)
+
     if (
         target_verify_uses_decode_math()
         and hidden_states.ndim == 2

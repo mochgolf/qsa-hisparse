@@ -82,7 +82,8 @@ def test_graph_replay_ring_addresses_for_two_leases():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_fused_draft_metadata_matches_native_and_ring_remap():
+@pytest.mark.parametrize("draft_passes", [1, 2, 3])
+def test_fused_draft_metadata_matches_native_and_ring_remap(draft_passes):
     full_page, ratio, pages = 64, 4, 2001
     table = torch.arange(
         4 * pages * full_page, device="cuda", dtype=torch.int32
@@ -92,22 +93,23 @@ def test_fused_draft_metadata_matches_native_and_ring_remap():
         def field(shape=(1,), dtype=torch.int32):
             return torch.full(shape, -1, device="cuda", dtype=dtype)
 
-        buffers = (
-            field(), field(), field(), field(),
-            field((1, pages)), field(), field(dtype=torch.int64),
-            field((1, ratio)), field(),
+        buffers = tuple(
+            (field(), field(), field(), field(), field((1, pages)), field(),
+             field(dtype=torch.int64), field((1, ratio)), field())
+            for _ in range(draft_passes)
         )
-        return ((buffers,), table, table.stride(0), pages, ratio, full_page)
+        return (buffers, table, table.stride(0), pages, ratio, full_page)
 
     expected, actual = arguments(), arguments()
-    (ref,), (out,) = expected[0], actual[0]
     seq_lens = torch.empty((1,), device="cuda", dtype=torch.int64)
     req_pool = torch.empty((1,), device="cuda", dtype=torch.int32)
     for length, req in ((0, 0), (3, 3), (4, 1), (7, 2), (8, 3), (127747, 2), (127748, 1)):
         seq_lens.fill_(length)
         req_pool.fill_(req)
         launch_draft_graph_metadata(expected, seq_lens, req_pool, 1, 0)
-        index_ring._remap(ref[5], ref[6], ref[7], 1, ratio)
+        for ref in expected[0]:
+            index_ring._remap(ref[5], ref[6], ref[7], 1, ratio)
         index_ring._launch_widened_draft_metadata(actual, seq_lens, req_pool)
-        for result, reference in zip(out, ref, strict=True):
-            torch.testing.assert_close(result, reference, atol=0, rtol=0)
+        for out, ref in zip(actual[0], expected[0], strict=True):
+            for result, reference in zip(out, ref, strict=True):
+                torch.testing.assert_close(result, reference, atol=0, rtol=0)
