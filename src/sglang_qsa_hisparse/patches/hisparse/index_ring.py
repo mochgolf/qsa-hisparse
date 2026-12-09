@@ -6,7 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.runtime_context import get_context, get_spec
+from sglang.srt.layers.attention.qsa.graph_metadata import _qsa_graph_row_metadata_kernel
+from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import HISPARSE
@@ -132,13 +133,75 @@ def _remap_replay_ring(_result, *, metadata, num_rows, **_kwargs):
 
 @patch(
     f"{_GRAPH}.launch_draft_graph_metadata",
-    "after",
+    "around",
     feature=HISPARSE,
     row="Q17",
+    depends=(f"{_GRAPH}._qsa_graph_row_metadata_kernel",),
     reason="Refresh the same widened pending-ring addresses for each captured draft step.",
 )
-def _remap_draft_ring(_result, args, seq_lens, req_pool_indices, bs, num_padding):
-    if pending_group_count() == 2:
-        buffers, _, _, _, ratio, _ = args
+def _remap_draft_ring(original, args, seq_lens, req_pool_indices, bs, num_padding):
+    groups = pending_group_count()
+    buffers, _, _, _, ratio, _ = args
+    if (
+        groups == 2
+        and bs == 1
+        and not num_padding
+        and len(buffers) == 1
+        and ratio == 4
+        and os.environ.get("SGLANG_QSA_TP1_FUSED_DRAFT_METADATA") == "1"
+        and get_parallel().tp_size == 1
+    ):
+        _launch_widened_draft_metadata(args, seq_lens, req_pool_indices)
+        return None
+
+    result = original(args, seq_lens, req_pool_indices, bs, num_padding)
+    if groups == 2:
         for step in buffers:
             _remap(step[5], step[6], step[7], bs, ratio)
+    return result
+
+
+@triton.jit
+def _widened_draft_metadata_kernel(
+    row_seq_lens,
+    row_req_pool,
+    compressed_lens,
+    write_locs,
+    page_table,
+    positions,
+    slots,
+    members,
+    prefix_lens,
+    seq_lens,
+    req_pool,
+    req_to_token,
+    row_stride,
+    MAX_PAGES: tl.constexpr,
+    RATIO: tl.constexpr,
+    FULL_PAGE: tl.constexpr,
+):
+    _qsa_graph_row_metadata_kernel(
+        row_seq_lens, row_req_pool, compressed_lens, write_locs, page_table,
+        positions, slots, members, req_to_token, row_stride, MAX_PAGES,
+        RATIO, FULL_PAGE, 128, seq_lens, req_pool, prefix_lens,
+        bs=1, num_padding=0, extend_len=0, seq_offset=1, MODE=0,
+    )
+
+    # The native row helper writes the ring only in page tile zero. Replace
+    # those scalar stores in the same CTA before the draft graph reads them.
+    if tl.program_id(1) == 0:
+        pos = tl.maximum(tl.load(seq_lens).to(tl.int32), 0)
+        stride: tl.constexpr = 2 * RATIO
+        base = tl.load(req_pool).to(tl.int32) * stride
+        tl.store(slots, base + pos % stride)
+        for k in tl.static_range(RATIO):
+            member = tl.maximum(pos - (RATIO - 1 - k), 0)
+            tl.store(members + k, base + member % stride)
+
+
+def _launch_widened_draft_metadata(args, seq_lens, req_pool_indices):
+    (outputs,), req_to_token, row_stride, max_pages, ratio, full_page = args
+    _widened_draft_metadata_kernel[(1, triton.cdiv(max_pages, 128))](
+        *outputs, seq_lens, req_pool_indices, req_to_token, row_stride,
+        max_pages, ratio, full_page, num_warps=1,
+    )

@@ -750,7 +750,7 @@
       "patches": [
         {
           "target": "sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata",
-          "hook_type": "after"
+          "hook_type": "around"
         }
       ],
       "attach": []

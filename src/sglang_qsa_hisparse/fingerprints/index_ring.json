@@ -1,4 +1,13 @@
 {
+  "sglang.srt.layers.attention.qsa.graph_metadata._qsa_graph_row_metadata_kernel": {
+    "def_line": 70,
+    "file": "sglang/srt/layers/attention/qsa/graph_metadata.py",
+    "first_line": 69,
+    "kind": "function",
+    "module_sha256": "aa5925eb0f0984708c227d808b2e46f7507d87841d20b4282f0aeb5484b29683",
+    "qualname": "_qsa_graph_row_metadata_kernel",
+    "sha256": "fc36ff13cf89e93d7a9392b48c03e5731fdb289173574902bc1b342876e8b151"
+  },
   "sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata": {
     "def_line": 291,
     "file": "sglang/srt/layers/attention/qsa/graph_metadata.py",
