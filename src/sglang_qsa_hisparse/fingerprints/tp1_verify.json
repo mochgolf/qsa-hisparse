@@ -35,6 +35,15 @@
     "qualname": "Scheduler.update_cache_from_scheduler",
     "sha256": "a44ff95f0b84574b9e83f076bce1698c8a7bf098f2962b3c12b621edff659cd6"
   },
+  "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts": {
+    "def_line": 693,
+    "file": "sglang/srt/models/qwen2_moe.py",
+    "first_line": 693,
+    "kind": "function",
+    "module_sha256": "b353bea2c2fbfc57ea27f9b1f703d4f1863c2e63b732faf7ff22054ccccd375a",
+    "qualname": "Qwen2MoeSparseMoeBlock._forward_router_experts",
+    "sha256": "a135af17245c3660c230c9c3f055c3c5815a9cc4ac07f4b2478ca7381135e38b"
+  },
   "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward": {
     "def_line": 799,
     "file": "sglang/srt/models/qwen2_moe.py",
@@ -43,6 +52,15 @@
     "module_sha256": "b353bea2c2fbfc57ea27f9b1f703d4f1863c2e63b732faf7ff22054ccccd375a",
     "qualname": "Qwen2MoeSparseMoeBlock.forward",
     "sha256": "276bfd56d5b600dee4353d80b3b754c8981e7928ed8ab03be922ad8970f738b5"
+  },
+  "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream": {
+    "def_line": 737,
+    "file": "sglang/srt/models/qwen2_moe.py",
+    "first_line": 737,
+    "kind": "function",
+    "module_sha256": "b353bea2c2fbfc57ea27f9b1f703d4f1863c2e63b732faf7ff22054ccccd375a",
+    "qualname": "Qwen2MoeSparseMoeBlock.forward_normal_dual_stream",
+    "sha256": "d222303c541a1b752b240bcf272fb4a528258f9bcd72589b77d6d7cc2c108906"
   },
   "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj": {
     "def_line": 835,

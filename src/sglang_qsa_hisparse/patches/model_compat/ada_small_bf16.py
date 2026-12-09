@@ -47,6 +47,16 @@ _VERIFY_PLANS = {
     (12352, 2048): (128, 128, 1, 4, 3),
 }
 
+# Native split width and measured unroll for the BF16 verify weight shapes.
+_PARITY_PROJECTION_PLANS = {
+    (640, 2048): (32, 16),    # QSA indexer
+    (1024, 2048): (16, 16),  # Shared expert gate and up
+    (2048, 2048): (16, 16),  # PLE value
+    (8192, 2048): (16, 8),   # PLE key
+    (9216, 2048): (16, 8),   # QSA QKV
+    (2048, 4096): (16, 16),  # QSA/GDN output
+}
+
 
 @patch(
     "sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward",
@@ -159,13 +169,15 @@ def _skinny_linear(original, self, layer, x, bias=None):
         and x.shape[0] == 3
         and x.dtype == layer.weight.dtype == torch.bfloat16
     ):
+        plan = _PARITY_PROJECTION_PLANS.get(tuple(layer.weight.shape))
         if (
             bias is None
-            and layer.weight.shape in ((9216, 2048), (2048, 4096))
+            and plan is not None
             and x.is_contiguous()
             and layer.weight.is_contiguous()
         ):
-            return decode_order_bf16_projection(x, layer.weight)
+            width, unroll = plan
+            return decode_order_bf16_projection(x, layer.weight, width=width, unroll=unroll)
         return torch.cat([original(self, layer, row, bias) for row in x.split(1)], dim=0)
     if _verify.get():
         out = _planned_projection(x, layer.weight, bias, _VERIFY_PLANS, verify=True)
@@ -281,20 +293,22 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
 
 
 @patch(
-    "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
+    "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts",
     "around",
     feature=MODEL_COMPAT,
     row="D12",
-    reason="Keep Marlin's split-K grouping identical to a single-token decode.",
+    depends=(
+        "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
+        "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream",
+    ),
+    reason="Keep routed Marlin on single-token groups while sharing the dense projection across rows.",
 )
-def _target_moe(original, self, hidden_states, forward_batch=None, defer_finalize=False):
+def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
     if (
         target_verify_uses_decode_math()
         and hidden_states.shape == (3, 2048)
         and hidden_states.dtype == torch.bfloat16
         and not defer_finalize
     ):
-        return torch.cat([
-            original(self, row, forward_batch) for row in hidden_states.split(1)
-        ], dim=0)
-    return original(self, hidden_states, forward_batch, defer_finalize)
+        return torch.cat([original(self, row) for row in hidden_states.split(1)], dim=0)
+    return original(self, hidden_states, defer_finalize=defer_finalize)

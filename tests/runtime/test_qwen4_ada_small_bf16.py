@@ -139,7 +139,7 @@ def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("shape", [(9216, 2048), (2048, 4096)])
+@pytest.mark.parametrize("shape", [(9216, 2048), (2048, 4096), (640, 2048), (1024, 2048)])
 def test_verify_shared_projections_match_independent_native_gemvs(shape):
     if torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("requires Ada")

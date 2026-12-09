@@ -205,7 +205,7 @@
       "feature": "model_compat",
       "patches": [
         {
-          "target": "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
+          "target": "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts",
           "hook_type": "around"
         }
       ],
