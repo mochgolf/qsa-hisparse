@@ -30,6 +30,35 @@ def pending_group_count() -> int:
 
 
 @patch(
+    "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._require_chain_speculation",
+    "around",
+    feature=HISPARSE,
+    row="Q18",
+    reason="Allow five verify rows when the two physical C4 index groups are present.",
+)
+def _validate_wide_chain(original, self, forward_mode, spec_info):
+    if (
+        forward_mode is not None
+        and forward_mode.is_target_verify()
+        and getattr(spec_info, "topk", 1) == 1
+        and getattr(spec_info, "draft_token_num", 0) == 5
+        and self.compress_ratio == 4
+        and pending_group_count() == 2
+        and get_parallel().tp_size == 1
+    ):
+        pool = self.token_to_kv_pool
+        # A pending group can have three committed keys before a five-row
+        # verify. The preceding tail and all proposals fit in eight slots.
+        rows = pool.qsa_num_request_slots * 2 * self.compress_ratio
+        if (
+            pool.qsa_rope_position_buffer.shape[0] >= rows
+            and all(key.shape[0] >= rows for key in pool.qsa_key_state_buffer_pool)
+        ):
+            return None
+    return original(self, forward_mode, spec_info)
+
+
+@patch(
     f"{_META}.build_pending_ring_slots",
     "around",
     feature=HISPARSE,

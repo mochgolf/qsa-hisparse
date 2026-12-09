@@ -12,7 +12,7 @@ from sglang_qsa_hisparse.patches.hisparse import index_ring
 
 
 @pytest.mark.parametrize("start", [128357, 128358, 128359])
-@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("width", [2, 3, 4, 5])
 def test_group_members_survive_the_whole_verify_write(monkeypatch, start, width):
     monkeypatch.setattr(index_ring, "pending_group_count", lambda: 2)
     request = torch.tensor([1])
@@ -45,8 +45,8 @@ def test_group_members_survive_the_whole_verify_write(monkeypatch, start, width)
     store(torch.arange(start_group, start))
     store(torch.arange(start, start + width))
     group_end = start_group + ratio - 1
-    if start + width > group_end:
-        assert members(group_end) == list(range(start_group, group_end + 1))
+    for end in range(group_end, start + width, ratio):
+        assert members(end) == list(range(end - ratio + 1, end + 1))
 
     # Accept the first row and overwrite the rejected suffix in the next window.
     next_start = start + 1

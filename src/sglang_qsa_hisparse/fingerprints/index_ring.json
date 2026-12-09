@@ -43,5 +43,14 @@
     "module_sha256": "84105bc31aa3621887ef92fe44724b9077c175b54a9c95928bc97081cddca889",
     "qualname": "build_pending_ring_slots",
     "sha256": "c2155c8f467a7b8bf3a7f6e5e9148396d76e85d7cbea27a96af7ecc13cddef56"
+  },
+  "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._require_chain_speculation": {
+    "def_line": 284,
+    "file": "sglang/srt/layers/attention/qwen_sparse_attn_backend.py",
+    "first_line": 284,
+    "kind": "function",
+    "module_sha256": "cc0a859d19f4ce8aa77fcd1159b96c072e46c8a2ce55c9289624d5ac8ba7133c",
+    "qualname": "QwenSparseAttnBackend._require_chain_speculation",
+    "sha256": "fb0f1a900c6aafdf8d43783b670e6f385095688be2555bd34a85df86f2d5aa86"
   }
 }
