@@ -157,3 +157,24 @@ def test_verify_shared_projections_match_independent_native_gemvs(shape):
         ada._verify_parity.reset(scope)
     reference = torch.cat([torch.nn.functional.linear(row, weight) for row in inputs.split(1)])
     torch.testing.assert_close(value, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("method", [ada.UnquantizedEmbeddingMethod, ada.UnquantizedLinearMethod])
+def test_full_target_head_uses_grouped_gemv_with_graph_logits_buffer(monkeypatch, method):
+    weight = SimpleNamespace(
+        shape=(248320, 2048), dtype=torch.bfloat16, is_contiguous=lambda: True,
+    )
+    head = SimpleNamespace(weight=weight, quant_method=method())
+    processor = SimpleNamespace(
+        use_fp32_lm_head=False, use_fp32_lm_head_output=False, rl_on_policy_target=None,
+    )
+    inputs = torch.empty((3, 2048), dtype=torch.bfloat16)
+    graph_buffer = torch.empty((3, 248320), dtype=torch.float32)
+    grouped = object()
+    monkeypatch.setattr(ada, "decode_order_bf16_projection", lambda x, w: grouped)
+    scope = ada._verify_parity.set(True)
+    try:
+        result = ada._target_lm_head(lambda *_a, **_kw: None, processor, inputs, head, out=graph_buffer)
+    finally:
+        ada._verify_parity.reset(scope)
+    assert result is grouped

@@ -4,7 +4,7 @@ import os
 from contextvars import ContextVar
 
 import torch
-from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod, UnquantizedLinearMethod
 from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
@@ -255,7 +255,6 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
         and hidden_states.ndim == 2
         and hidden_states.shape[0] == 3
         and hidden_states.dtype == torch.bfloat16
-        and out is None
     ):
         weight = getattr(lm_head, "weight", None)
         if (
@@ -263,16 +262,21 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
             and weight.shape == (248320, 2048)
             and weight.dtype == torch.bfloat16
             and embedding_bias is None
-            and type(getattr(lm_head, "quant_method", None)) is UnquantizedEmbeddingMethod
+            and type(getattr(lm_head, "quant_method", None)) in (
+                UnquantizedEmbeddingMethod, UnquantizedLinearMethod,
+            )
             and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
             and self.rl_on_policy_target is None
             and hidden_states.is_contiguous()
             and weight.is_contiguous()
         ):
+            # The native BF16 matmul also lets the logits processor copy its
+            # result to the graph's FP32 buffer after scaling and softcap.
             return decode_order_bf16_projection(hidden_states, weight)
-        return torch.cat([
-            original(self, row, lm_head, embedding_bias) for row in hidden_states.split(1)
-        ], dim=0)
+        if out is None:
+            return torch.cat([
+                original(self, row, lm_head, embedding_bias) for row in hidden_states.split(1)
+            ], dim=0)
     return original(self, hidden_states, lm_head, embedding_bias, out=out)
 
 
