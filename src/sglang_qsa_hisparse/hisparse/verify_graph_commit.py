@@ -85,7 +85,7 @@ def _commit_verify_rows(
         if will_close:
             tl.debug_barrier()
 
-        # WIDTH is below four, so this prefix can close at most one C4 group.
+        # Close any complete C4 groups directly from their proposal rows.
         for j in tl.static_range(WIDTH):
             if accept_count > j:
                 token_pos = prefix_len + j
@@ -120,11 +120,12 @@ def _commit_verify_rows(
                 close_len = prefix_len + j + 1
                 if close_len % 4 == 0:
                     block = close_len // 4 - 1
-                    from_proposal = member >= tail
+                    proposal_index = block * 4 + member - prefix_len
+                    from_proposal = proposal_index >= 0
                     pack_proposal_row = (
                         PROPOSAL_START
                         + token_slot * WIDTH
-                        + tl.maximum(member - tail, 0)
+                        + tl.maximum(proposal_index, 0)
                     )
                     proposal_k = tl.load(
                         k_base + pack_proposal_row * TOKEN_BYTES + token_byte,
@@ -165,7 +166,7 @@ class PackedVerifyCommit:
     the first verify scratch row for lease slot zero. The caller supplies
     physical lease slots and the pre-verify sequence lengths as device tensors.
 
-    This helper supports QSA's byte KV layout, widths two and three, positive
+    This helper supports QSA's byte KV layout, widths two through five, positive
     head counts, and head dimension 256.
     """
 
@@ -175,8 +176,8 @@ class PackedVerifyCommit:
         self, full, host_slabs, ring_start: int, proposal_start: int, device,
         *, verify_width: int = 2,
     ):
-        if verify_width not in (2, 3):
-            raise ValueError("verify commit supports widths two and three")
+        if verify_width not in (2, 3, 4, 5):
+            raise ValueError("verify commit supports widths two through five")
         self.verify_width = verify_width
         self.device = torch.device(device)
         self._full = full

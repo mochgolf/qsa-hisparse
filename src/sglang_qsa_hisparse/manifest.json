@@ -151,6 +151,132 @@
       ],
       "attach": []
     },
+    "D07": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.managers.scheduler.Scheduler.update_cache_from_scheduler",
+          "hook_type": "after"
+        }
+      ],
+      "attach": []
+    },
+    "D08": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D09": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D10": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D11": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D12": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D13": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D14": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.managers.scheduler.Scheduler._forward_isolation",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify",
+          "hook_type": "after"
+        },
+        {
+          "target": "sglang.srt.managers.utils.GenerationBatchResult.copy_to_cpu",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D15": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_utils.eagle_prepare_for_decode",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D16": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.speculative.eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner.execute",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.kernels.ops.memory.small_copy.try_small_copy",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "D17": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
@@ -338,6 +464,16 @@
         },
         {
           "target": "sglang.srt.layers.hyperconnection.GatedResidual.combine_and_normalize",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "H09": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward",
           "hook_type": "around"
         }
       ],
@@ -628,7 +764,17 @@
       "patches": [
         {
           "target": "sglang.srt.layers.attention.qsa.graph_metadata.launch_draft_graph_metadata",
-          "hook_type": "after"
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "Q18": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._require_chain_speculation",
+          "hook_type": "around"
         }
       ],
       "attach": []
@@ -778,6 +924,16 @@
       "patches": [
         {
           "target": "sglang.kernels.ops.attention.fast_topk.fast_topk",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
+    "T06": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens",
           "hook_type": "around"
         }
       ],

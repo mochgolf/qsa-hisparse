@@ -24,6 +24,25 @@ HOOK_TYPES = ("before", "after", "around", "replace")
 BACKEND = "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend"
 
 OVERRIDES = {
+    "D14": {
+        "patches": [
+            {"target": "sglang.srt.managers.scheduler.Scheduler._forward_isolation", "hook_type": "around"},
+            {"target": "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify", "hook_type": "after"},
+            {"target": "sglang.srt.managers.utils.GenerationBatchResult.copy_to_cpu", "hook_type": "around"},
+        ],
+    },
+    "D16": {
+        "patches": [
+            {"target": "sglang.srt.speculative.eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner.execute", "hook_type": "around"},
+            {"target": "sglang.kernels.ops.memory.small_copy.try_small_copy", "hook_type": "around"},
+        ],
+    },
+    "D17": {
+        "patches": [
+            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape", "hook_type": "around"},
+            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant", "hook_type": "around"},
+        ],
+    },
     "E08": {
         "patches": [
             {"target": "sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.load_weights", "hook_type": "replace"},

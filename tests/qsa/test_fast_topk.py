@@ -202,6 +202,62 @@ def test_fast_topk_unsupported_k():
         fast_topk(score, lengths, 1024)
 
 
+def test_stable_prefill_topk_keeps_logical_order_and_resolves_cutoff_ties():
+    from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
+    from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
+
+    score, lengths, starts = _overflow_fixture(512, 1.0)
+    start = int(starts[3])
+    length = int(lengths[3])
+    # The cutoff now falls inside a large tied group with higher scores
+    # interleaved. Keep the other rows for the unique-cutoff and padding cases.
+    row = score[3, start : start + length]
+    row.fill_(1.0)
+    row[::41] = 2.0
+
+    expected = _qsa_stable_topk(score, starts, lengths, 512)
+    for _ in range(4):
+        assert torch.equal(stable_prefill_topk_512(score, lengths, starts), expected)
+
+
+def test_stable_decode_topk_replays_with_new_scores_and_lengths():
+    from sglang_qsa_hisparse.kernels.qsa_decode_topk import stable_decode_topk_512
+
+    width = 33017
+    scores = torch.zeros((3, width + 32), device="cuda")[:, :width]
+    scores[0] = torch.arange(width, device="cuda", dtype=torch.float32)
+    scores[1, 1:513:2] = -float("inf")
+    scores[2].fill_(float("nan"))
+    lengths = torch.tensor([width, 513, 512], device="cuda", dtype=torch.int32)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        stable_decode_topk_512(scores, lengths)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = stable_decode_topk_512(scores, lengths)
+
+    for replay in range(2):
+        if replay:
+            scores[0].zero_()
+            scores[0, ::97] = 1
+            scores[2].zero_()
+            scores[2, 1:769:2] = -0.0
+            lengths.copy_(torch.tensor([width, 0, 769], dtype=torch.int32))
+        expected = torch.full_like(output, -1, device="cpu")
+        cpu_scores = scores.cpu()
+        for row, length in enumerate(lengths.tolist()):
+            if length <= 512:
+                expected[row, :length] = torch.arange(length, dtype=torch.int32)
+            else:
+                selected = cpu_scores[row, :length].argsort(descending=True, stable=True)[:512]
+                expected[row] = selected.sort().values
+        graph.replay()
+        assert torch.equal(output.cpu(), expected)
+
+
 if __name__ == "__main__":
     import sys
 

@@ -16,8 +16,11 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("width", [2, 3])
-def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
+@pytest.mark.parametrize(
+    ("width", "hot_blocks", "fifo"),
+    [(2, None, False), (3, None, False), (3, 8192, False), (3, 2048, True)],
+)
+def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width, hot_blocks, fifo):
     device = torch.device("cuda", torch.cuda.current_device())
     head_dim, record_bytes = 256, 2048
     host = torch.empty((2, 1, 2048, record_bytes), dtype=torch.uint8, pin_memory=True)
@@ -45,7 +48,8 @@ def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
     compact = torch.zeros((2, 2 * width * 2052, 1, head_dim), device=device, dtype=torch.uint8)
     table = torch.zeros((2 * width, 8192), device=device, dtype=torch.int32)
     cache = PackedVerifyCache(
-        host, "cuda", heads=1, head_dim=head_dim, verify_width=width, refetch_stats=True
+        host, "cuda", heads=1, head_dim=head_dim, verify_width=width, refetch_stats=True,
+        hot_blocks=hot_blocks, fifo=fifo,
     )
 
     def gather():
@@ -81,9 +85,57 @@ def test_verify_graph_reads_both_leases_and_reuses_completed_blocks(width):
     assert not cache.errors.any().item()
 
 
+def test_fifo_wrap_preserves_hits_and_gathers_the_correct_kv():
+    device = torch.device("cuda", torch.cuda.current_device())
+    block_count, head_dim = 2600, 8
+    record_bytes = 8 * head_dim
+    host = torch.empty((1, 1, block_count, record_bytes), dtype=torch.uint8, pin_memory=True)
+    host.random_(256)
+    cache = PackedVerifyCache(
+        host, device, heads=1, head_dim=head_dim, verify_width=3, refetch_stats=True,
+        hot_blocks=1545, fifo=True,
+    )
+    raw = torch.full((3, 2051), -1, dtype=torch.int32, device=device)
+    compact = torch.zeros((2, 3 * 2052, 1, head_dim), dtype=torch.uint8, device=device)
+    table = torch.zeros((3, cache.capacity), dtype=torch.int32, device=device)
+    raw_pool = torch.zeros((8, 1, head_dim), dtype=torch.uint8, device=device)
+    slot = torch.zeros(1, dtype=torch.int32, device=device)
+    length = torch.full_like(slot, block_count * 4 - 4)
+    real = torch.zeros_like(slot)
+
+    def gather():
+        cache.gather(0, raw, slot, length, real, raw_pool, raw_pool, 0, 5, compact, table)
+
+    gather()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gather()
+    real.fill_(1)
+
+    def replay(starts, misses):
+        blocks = torch.tensor(starts).unsqueeze(1) + torch.arange(512)
+        positions = (blocks.unsqueeze(-1) * 4 + torch.arange(4)).reshape(3, 2048)
+        raw[:, :2048].copy_(positions)
+        graph.replay()
+        assert cache.miss_bytes.item() == misses * record_bytes
+        for row in range(3):
+            physical = table[row, positions[row].to(device)].long()
+            expected = host[0, 0, blocks[row]].view(512, 2, 4, head_dim)
+            expected = expected.permute(1, 0, 2, 3).reshape(2, 2048, 1, head_dim)
+            torch.testing.assert_close(compact[:, physical].cpu(), expected)
+
+    replay((0, 512, 1024), 1536)
+    replay((0, 1536, 2048), 1024)
+    replay((0, 1536, 2048), 0)
+    assert not cache.errors.any().item()
+
+
 @pytest.mark.parametrize(
     "width,lengths,counts",
-    [(2, [7, 6], [2, 1]), (3, [7, 6], [3, 1]), (3, [7, 5], [2, 3])],
+    [
+        (2, [7, 6], [2, 1]), (3, [7, 6], [3, 1]), (3, [7, 5], [2, 3]),
+        (4, [7, 5], [4, 4]), (5, [7, 5], [5, 4]),
+    ],
 )
 def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap(width, lengths, counts):
     device = torch.device("cuda", torch.cuda.current_device())

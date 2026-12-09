@@ -10,6 +10,8 @@ imported from the pinned module.
 
 from __future__ import annotations
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -195,6 +197,48 @@ def hc_combine_and_normalize_sm89_b1(block, residual, normed, injection, weight,
 
 
 @triton.jit
+def _hc_mix_ordered_down_packed(
+    x_ptr, base_ptr, delta_ptr, minimum_ptr, lookup_ptr, fallback_ptr, partial_ptr,
+    pid, offs_m, mask_m, ROWS: tl.constexpr, BLOCK_K: tl.constexpr, SPLITS: tl.constexpr,
+):
+    # One K split and 64 outputs per CTA on the 128-SM Ada grid.
+    lowrank: tl.constexpr = 256
+    width: tl.constexpr = SPLITS * BLOCK_K
+    block_n: tl.constexpr = 64
+    n_blocks: tl.constexpr = lowrank // block_n
+    n = (pid % n_blocks) * block_n + tl.arange(0, block_n)
+    split = pid // n_blocks
+    k = split * BLOCK_K + tl.arange(0, BLOCK_K)
+    x = tl.load(
+        x_ptr + offs_m[:, None] * width + k[None, :],
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+
+    tile = n[:, None] * (width // 128) + k[None, :] // 128
+    lane = k[None, :] % 128
+    # Read the byte arrays as 16-bit words to retain the dense BF16 MMA
+    # operand layout. Byte loads otherwise select a different K grouping.
+    base = tl.load(base_ptr + tile * 64 + lane // 2).to(tl.int32)
+    mantissa_sign = (base >> (8 * (lane % 2))) & 255
+    packed_delta = tl.load(delta_ptr + tile * 32 + lane // 4).to(tl.int32)
+    delta = (packed_delta >> (4 * (lane % 4))) & 15
+    minima = tl.load(minimum_ptr + tile // 2).to(tl.int32)
+    exponent = ((minima >> (8 * (tile % 2))) & 255) + delta
+    bits = ((mantissa_sign & 128) << 8) | (exponent << 7) | (mantissa_sign & 127)
+    decoded = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    index = tl.load(lookup_ptr + tile).to(tl.int32)
+    use_fallback = index != 65535
+    fallback = tl.load(fallback_ptr + index * 128 + lane, mask=use_fallback, other=0)
+    weight = tl.where(use_fallback, fallback, decoded)
+    partial = tl.dot(x, tl.trans(weight), tl.zeros((ROWS, block_n), tl.float32))
+    tl.store(
+        partial_ptr + split * (ROWS * lowrank) + offs_m[:, None] * lowrank + n[None, :],
+        partial,
+    )
+
+
+@triton.jit
 def _hc_mix_stable_persistent_kernel(
     x_ptr,
     w_down_ptr,
@@ -216,6 +260,11 @@ def _hc_mix_stable_persistent_kernel(
     BLOCK_J: tl.constexpr,
     BLOCK_R: tl.constexpr,
     SPLITS: tl.constexpr,
+    packed_delta_ptr=None,
+    packed_minimum_ptr=None,
+    packed_lookup_ptr=None,
+    packed_fallback_ptr=None,
+    PACKED_DOWN: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     offs_m = tl.arange(0, ROWS)
@@ -228,35 +277,41 @@ def _hc_mix_stable_persistent_kernel(
     # Each split owns disjoint scratch; one later CTA reduces splits in a
     # fixed order. This preserves the one-launch persistent schedule while
     # removing the floating-point atomic order from short extend batches.
-    for tile in range(pid, n_blocks * SPLITS, num_ctas):
-        nb = tile % n_blocks
-        split_id = tile // n_blocks
-        n = nb * BLOCK_N + offs_n
-        mask_n = n < LOWRANK
-        partial = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
-        for part in range(0, tl.cdiv(k_chunks, SPLITS)):
-            kc = split_id + part * SPLITS
-            k = kc * BLOCK_K + offs_k
-            mask_k = k < K
-            xt = tl.load(
-                x_ptr + offs_m[:, None] * K + k[None, :],
-                mask=mask_m[:, None] & mask_k[None, :],
-                other=0.0,
-            )
-            w = tl.load(
-                w_down_ptr + n[:, None] * K + k[None, :],
-                mask=mask_n[:, None] & mask_k[None, :],
-                other=0.0,
-            )
-            partial = tl.dot(xt, tl.trans(w), partial)
-        tl.store(
-            partial_ptr
-            + split_id * (ROWS * LOWRANK)
-            + offs_m[:, None] * LOWRANK
-            + n[None, :],
-            partial,
-            mask=mask_n[None, :],
+    if PACKED_DOWN:
+        _hc_mix_ordered_down_packed(
+            x_ptr, w_down_ptr, packed_delta_ptr, packed_minimum_ptr, packed_lookup_ptr,
+            packed_fallback_ptr, partial_ptr, pid, offs_m, mask_m, ROWS, BLOCK_K, SPLITS,
         )
+    else:
+        for tile in range(pid, n_blocks * SPLITS, num_ctas):
+            nb = tile % n_blocks
+            split_id = tile // n_blocks
+            n = nb * BLOCK_N + offs_n
+            mask_n = n < LOWRANK
+            partial = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+            for part in range(0, tl.cdiv(k_chunks, SPLITS)):
+                kc = split_id + part * SPLITS
+                k = kc * BLOCK_K + offs_k
+                mask_k = k < K
+                xt = tl.load(
+                    x_ptr + offs_m[:, None] * K + k[None, :],
+                    mask=mask_m[:, None] & mask_k[None, :],
+                    other=0.0,
+                )
+                w = tl.load(
+                    w_down_ptr + n[:, None] * K + k[None, :],
+                    mask=mask_n[:, None] & mask_k[None, :],
+                    other=0.0,
+                )
+                partial = tl.dot(xt, tl.trans(w), partial)
+            tl.store(
+                partial_ptr
+                + split_id * (ROWS * LOWRANK)
+                + offs_m[:, None] * LOWRANK
+                + n[None, :],
+                partial,
+                mask=mask_n[None, :],
+            )
     _grid_barrier(counters_ptr + 0, num_ctas)
 
     for nb in range(pid, n_blocks, num_ctas):
@@ -282,6 +337,11 @@ def _hc_mix_stable_persistent_kernel(
     offs_j = tl.arange(0, BLOCK_J)
     offs_r = tl.arange(0, BLOCK_R)
     offs_g = tl.arange(0, HC)
+    up_pipeline_stages: tl.constexpr = 2 if BLOCK_J == 16 else None
+    if BLOCK_J == 16:
+        # J16 stores the lower shuffle pair. Swap the pairs so that it
+        # contracts the same two products into FMAs as the J32 epilogue.
+        offs_g = offs_g ^ 2
     j_blocks = tl.cdiv(HS, BLOCK_J)
     for jb in range(pid, j_blocks, num_ctas):
         j = jb * BLOCK_J + offs_j
@@ -292,7 +352,7 @@ def _hc_mix_stable_persistent_kernel(
             tl.broadcast_to(mask_j[None, :], (HC, BLOCK_J)), (HC * BLOCK_J,)
         )
         acc = tl.zeros((ROWS, HC * BLOCK_J), dtype=tl.float32)
-        for r0 in range(0, LOWRANK, BLOCK_R):
+        for r0 in tl.range(0, LOWRANK, BLOCK_R, num_stages=up_pipeline_stages):
             r = r0 + offs_r
             mask_r = r < LOWRANK
             a = tl.load(
@@ -329,6 +389,44 @@ def _hc_mix_stable_persistent_kernel(
         tl.store(counters_ptr + 0, 0)
         tl.store(counters_ptr + 1, 0)
         tl.store(counters_ptr + 2, 0)
+
+
+@cache
+def _device_sm_count(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def fused_hc_mix_sm89_ordered(x, w_down, w_up, *, block_j=32, packed_down=None):
+    """Launch the fixed-order Qwen4 HC geometry with one scratch allocation."""
+    rows, width = x.shape
+    hidden_size, lowrank = 2048, 256
+    out = x.new_empty((rows, hidden_size))
+    if rows == 0:
+        return out
+
+    rows_pad, splits = 16, 32
+    num_ctas = _device_sm_count(x.device)
+    partials = torch.empty((splits, rows_pad, lowrank), dtype=torch.float32, device=x.device)
+    packed_args = {}
+    if packed_down is not None and num_ctas == 128 and (rows, width) == (3, 8192):
+        w_down = packed_down.base.view(torch.uint16)
+        packed_args = dict(
+            packed_delta_ptr=packed_down.deltas.view(torch.uint16),
+            packed_minimum_ptr=packed_down.tile_min_exponent.view(torch.uint16),
+            packed_lookup_ptr=packed_down.fallback_lookup,
+            packed_fallback_ptr=packed_down.fallback_values,
+            PACKED_DOWN=True,
+        )
+    # Each reduction CTA owns disjoint columns and consumes its split 0
+    # entries before writing the sum there. The up projection starts after
+    # the existing grid barrier, when split 0 contains the full down result.
+    _hc_mix_stable_persistent_kernel[(num_ctas,)](
+        x, w_down, w_up, partials, partials, out, _get_counters(x.device),
+        width, lowrank, hidden_size, rows, num_ctas, 0.25,
+        ROWS=rows_pad, HC=4, BLOCK_N=32, BLOCK_K=256, BLOCK_J=block_j, BLOCK_R=64,
+        SPLITS=splits, num_warps=8, **packed_args,
+    )
+    return out
 
 
 def fused_hc_mix_supported(

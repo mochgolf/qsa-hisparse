@@ -1,4 +1,58 @@
 {
+  "sglang.srt.managers.scheduler.Scheduler._forward_isolation": {
+    "def_line": 4880,
+    "file": "sglang/srt/managers/scheduler.py",
+    "first_line": 4879,
+    "kind": "function",
+    "module_sha256": "8e054141ee63a6572919be3a07e227d41d8693ddbbdc7c2f713652051b50ba59",
+    "qualname": "Scheduler._forward_isolation",
+    "sha256": "2b43e51c76954e16f1e5bf24e52902fc7eac3350387d79e9297c2826dd8109b2"
+  },
+  "sglang.srt.managers.scheduler.Scheduler.run_batch": {
+    "def_line": 4924,
+    "file": "sglang/srt/managers/scheduler.py",
+    "first_line": 4923,
+    "kind": "function",
+    "module_sha256": "8e054141ee63a6572919be3a07e227d41d8693ddbbdc7c2f713652051b50ba59",
+    "qualname": "Scheduler.run_batch",
+    "sha256": "fa9398a6c5f3414c185f851e13d808ed45ed38ec6bee5b1702a1bb1b4c9a1083"
+  },
+  "sglang.srt.managers.utils.GenerationBatchResult.copy_to_cpu": {
+    "def_line": 182,
+    "file": "sglang/srt/managers/utils.py",
+    "first_line": 181,
+    "kind": "function",
+    "module_sha256": "23321e54ff6fe4009b00200df530eff218dc8c8190a2b186d50964df1da882c2",
+    "qualname": "GenerationBatchResult.copy_to_cpu",
+    "sha256": "793defc4d3de8b3610de177459d32432567c0a23c60c7d6bf645a3b05d858799"
+  },
+  "sglang.srt.mem_cache.allocation.alloc_for_spec_decode": {
+    "def_line": 805,
+    "file": "sglang/srt/mem_cache/allocation.py",
+    "first_line": 805,
+    "kind": "function",
+    "module_sha256": "5ee7a7396106c278a136f5735b4dd4028c995a2ab7cc4800e64133f3f56a45bf",
+    "qualname": "alloc_for_spec_decode",
+    "sha256": "c6d5ed930a4c737847d98b7509aff0a2eb21bcd27ad7018e04a6d6bd9ce7d0ee"
+  },
+  "sglang.srt.mem_cache.allocation_sizing.get_alloc_reserve_per_decode": {
+    "def_line": 64,
+    "file": "sglang/srt/mem_cache/allocation_sizing.py",
+    "first_line": 64,
+    "kind": "function",
+    "module_sha256": "c0a757827ab883850058a517629c98b9cfab69a2a9e0d26a3d5b9b4730f2f484",
+    "qualname": "get_alloc_reserve_per_decode",
+    "sha256": "988cf385cd151b101ffa3164483c162218633ae353676e91df6719326288b880"
+  },
+  "sglang.srt.mem_cache.allocation_sizing.page_aligned_decode_alloc_lens": {
+    "def_line": 73,
+    "file": "sglang/srt/mem_cache/allocation_sizing.py",
+    "first_line": 73,
+    "kind": "function",
+    "module_sha256": "c0a757827ab883850058a517629c98b9cfab69a2a9e0d26a3d5b9b4730f2f484",
+    "qualname": "page_aligned_decode_alloc_lens",
+    "sha256": "a55c85e84d7591cfabfcb44c809cf1a60e063e738630047275c7a8f5fd68d571"
+  },
   "sglang.srt.speculative.eagle_post_verify_graphs.EaglePostVerifyGraphs.run": {
     "def_line": 54,
     "file": "sglang/srt/speculative/eagle_post_verify_graphs.py",
@@ -7,6 +61,15 @@
     "module_sha256": "5ebc4c497fbb6b52cac51588e7fa47328a6d814d12b36fab6f7e9b39c3c046c8",
     "qualname": "EaglePostVerifyGraphs.run",
     "sha256": "f81569aa308f161f384b65600393355a11e0c8d20c5e94e66dcea6aac8c6f3e4"
+  },
+  "sglang.srt.speculative.eagle_utils.eagle_prepare_for_decode": {
+    "def_line": 955,
+    "file": "sglang/srt/speculative/eagle_utils.py",
+    "first_line": 955,
+    "kind": "function",
+    "module_sha256": "fb556839915e81a6648de47ad356928dd6f1b8953dff53e5ccf0cdecc8fa3f3f",
+    "qualname": "eagle_prepare_for_decode",
+    "sha256": "a7054af5ba19aa6e11f1bba9b788fe1790165214161bd4e539f3b60d8cfacdb6"
   },
   "sglang.srt.speculative.eagle_worker_common.prepare_for_draft_extend": {
     "def_line": 114,
@@ -25,5 +88,23 @@
     "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
     "qualname": "EAGLEWorkerV2.forward_batch_generation",
     "sha256": "ad7256965866ebe675fe71682f70bcefc4a303249a831e6ff5ac5ff1fe9fdb90"
+  },
+  "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify": {
+    "def_line": 2049,
+    "file": "sglang/srt/speculative/eagle_worker_v2.py",
+    "first_line": 2049,
+    "kind": "function",
+    "module_sha256": "f9e1f15ba3e41f78cd48abafac891bd99ff59473a96017f45db940194df7daec",
+    "qualname": "EAGLEWorkerV2.verify",
+    "sha256": "98efe6977cdd96a4d70f05ed95fb0a4a256f17ace4012accce46cfaf6fc3e97b"
+  },
+  "sglang.srt.utils.common.async_d2h": {
+    "def_line": 608,
+    "file": "sglang/srt/utils/common.py",
+    "first_line": 608,
+    "kind": "function",
+    "module_sha256": "34dc280f0679c8355bbc6f0621c0ca0476c469c4bf98c9c8544c00bf54f10e54",
+    "qualname": "async_d2h",
+    "sha256": "7dd4d4aa40d0f5af1d59c764914a5f00884523d88ade5ffe228abeb46e8384d2"
   }
 }

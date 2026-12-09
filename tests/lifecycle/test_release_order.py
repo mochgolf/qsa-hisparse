@@ -203,7 +203,9 @@ class World:
     def acquire(self, row, rid):
         rt = self.runtime
         lease = rt.slots.acquire(row, int(self.pool.req_generation[row]), rid)
-        rt.requests[row] = SimpleNamespace(lease=lease, states=[], handoff_event=None, host=None)
+        rt.requests[row] = SimpleNamespace(
+            lease=lease, states=[], handoff_event=None, draft_tail_done=None, host=None,
+        )
         return lease
 
     def processor(self):
@@ -254,6 +256,9 @@ def test_finish_releases_the_lease_after_the_free_group_flush():
     world = World()
     req = world.leased_req()
     batch = SimpleNamespace(mamba_track_mask_cpu=None)
+    tail = Event()
+    tail.synchronize = lambda: world.ledger.append("draft_tail_done")
+    world.runtime.requests[req.kv.req_pool_idx].draft_tail_done = tail
 
     world.allocator.free_group_begin()  # As process_batch_result_decode does.
     world.processor()._handle_finish_state_updated_req(
@@ -268,6 +273,7 @@ def test_finish_releases_the_lease_after_the_free_group_flush():
         "claim_kv_row",
         "checkpoint",
         "runtime.release",
+        "draft_tail_done",
         "free_kv_row",
         "on_release",
         *RELEASE_TAIL,

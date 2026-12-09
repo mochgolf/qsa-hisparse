@@ -1,4 +1,49 @@
 {
+  "sglang.kernels.ops.attention.triton_gdn_fused_proj.fused_qkvzba_split_reshape_cat_contiguous": {
+    "def_line": 272,
+    "file": "sglang/kernels/ops/attention/triton_gdn_fused_proj.py",
+    "first_line": 272,
+    "kind": "function",
+    "module_sha256": "22382b37aed859cba1f2bf056dd09d263c87a248203972c34aa3eec29898c911",
+    "qualname": "fused_qkvzba_split_reshape_cat_contiguous",
+    "sha256": "ffb71f6b2f5ff855c9048ab5a5b24b11d3201016696709269079071e7d8b5392"
+  },
+  "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels.GPTQMarlinMoEKernel.apply": {
+    "def_line": 313,
+    "file": "sglang/srt/hardware_backend/gpu/quantization/gptq_kernels.py",
+    "first_line": 313,
+    "kind": "function",
+    "module_sha256": "4134148fcc97957eee13f0e3f4b0bd4ddaca52a5fd36ccc81e8b43c8242493a7",
+    "qualname": "GPTQMarlinMoEKernel.apply",
+    "sha256": "ed630967e9f0285b52101669dfd549b5e11317bd1216b133f6f59615028d0d26"
+  },
+  "sglang.srt.layers.dp_attention.is_dp_attention_enabled": {
+    "def_line": 498,
+    "file": "sglang/srt/layers/dp_attention.py",
+    "first_line": 498,
+    "kind": "function",
+    "module_sha256": "0986f25bb431dac381e07f2d4e7de7ae5285dd9b4f2ef90b9cdf85dba995b61f",
+    "qualname": "is_dp_attention_enabled",
+    "sha256": "360b3a70d453b54796551a58180b8d374a11a012f7b0c0adbc2b0f89ed18ae96"
+  },
+  "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin": {
+    "def_line": 116,
+    "file": "sglang/srt/layers/moe/moe_runner/marlin.py",
+    "first_line": 115,
+    "kind": "function",
+    "module_sha256": "6d3f40467bae1a34a289b8c9958a91c252b953b34c537348e443ac2f74122efa",
+    "qualname": "fused_experts_none_to_marlin",
+    "sha256": "d2e94f6b95731c6b3246c80cc736f1bede5b088baeb60b1fe321d241c817c0f6"
+  },
+  "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch": {
+    "def_line": 156,
+    "file": "sglang/srt/layers/moe/token_dispatcher/standard.py",
+    "first_line": 156,
+    "kind": "function",
+    "module_sha256": "6c9841c65cfebe1a86a59bc74cd3db78d2d931032530d689b868932f80cb3f37",
+    "qualname": "StandardDispatcher.dispatch",
+    "sha256": "d14118b55ce617db5753d93171d56d0119e73681fdd07441064c17ae73e4663c"
+  },
   "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply": {
     "def_line": 608,
     "file": "sglang/srt/layers/quantization/unquant.py",
@@ -7,6 +52,42 @@
     "module_sha256": "994f485a8c54e3d37f9bc3a9001b8d6c7b5c1a4e7473357669d7d10423920177",
     "qualname": "UnquantizedLinearMethod.apply",
     "sha256": "ec5645abbd546d5a10b2d19f07f65750ac5f05e0944c9dfb788d2e59c60713f5"
+  },
+  "sglang.srt.model_executor.forward_context.get_attn_backend": {
+    "def_line": 74,
+    "file": "sglang/srt/model_executor/forward_context.py",
+    "first_line": 74,
+    "kind": "function",
+    "module_sha256": "3f1245d8d767af6f704858e7523c7a828916f06fedbdff16eb0b368ca8e100eb",
+    "qualname": "get_attn_backend",
+    "sha256": "e44b17470caf05bff3d2c8dfaebfa9f5407ca6be10626ad9f68c43a788dec66b"
+  },
+  "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant": {
+    "def_line": 777,
+    "file": "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "first_line": 777,
+    "kind": "function",
+    "module_sha256": "f36e81854a06f6a8e0a466e7538367997fb730cdd62b55fdb7df3152f00c0c1b",
+    "qualname": "DecodeCudaGraphRunner._resolve_lora_variant",
+    "sha256": "5844f24caa80b1af40c5400173644b2943ce5f4168940417bab0c490c0adca8e"
+  },
+  "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape": {
+    "def_line": 1318,
+    "file": "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "first_line": 1318,
+    "kind": "function",
+    "module_sha256": "f36e81854a06f6a8e0a466e7538367997fb730cdd62b55fdb7df3152f00c0c1b",
+    "qualname": "DecodeCudaGraphRunner.capture_one_shape",
+    "sha256": "40cc0fdbd17f68fd3e29317d60ab7b75a9d2ed70bd816244be6eaac1799eb959"
+  },
+  "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward": {
+    "def_line": 1000,
+    "file": "sglang/srt/models/qwen3_5.py",
+    "first_line": 1000,
+    "kind": "function",
+    "module_sha256": "6bcd4699cba9671f953be325eac21d82c99aae41cfdbe57be07443dfb9df068d",
+    "qualname": "Qwen3_5GatedDeltaNet.forward",
+    "sha256": "6dbef1e504c151ba11fb8ed9f39e1f9dc605971285274fe5ec5a6e20170930d1"
   },
   "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward": {
     "def_line": 2070,

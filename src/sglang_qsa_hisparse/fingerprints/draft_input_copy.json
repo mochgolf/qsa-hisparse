@@ -1,0 +1,38 @@
+{
+  "sglang.kernels.ops.memory.small_copy.try_small_copy": {
+    "def_line": 50,
+    "file": "sglang/kernels/ops/memory/small_copy.py",
+    "first_line": 50,
+    "kind": "function",
+    "module_sha256": "6ab3af870dd0d85b670cdb82a2ecd23d86a3ace7a12129cd2b4c03346ea85b4c",
+    "qualname": "try_small_copy",
+    "sha256": "385ba53a1b7596fcfe87540d83704a5ce6e474832e83f16f3a5abe5713e9e82b"
+  },
+  "sglang.kernels.ops.memory.small_field_copy.SmallFieldCopyPlan.__call__": {
+    "def_line": 131,
+    "file": "sglang/kernels/ops/memory/small_field_copy.py",
+    "first_line": 131,
+    "kind": "function",
+    "module_sha256": "0dfc75b21b2c9b8cfcde8aba94c6c32cc058853a5c7b71c16ad989ae0a6e09cb",
+    "qualname": "SmallFieldCopyPlan.__call__",
+    "sha256": "1ef4dbadbce8dbab59cbdcdb8aeb4e91959fafe6631afea0b6fd2cbf93090fad"
+  },
+  "sglang.srt.model_executor.runner_utils.buffers._grouped_foreach_copy_": {
+    "def_line": 40,
+    "file": "sglang/srt/model_executor/runner_utils/buffers.py",
+    "first_line": 40,
+    "kind": "function",
+    "module_sha256": "3c12f4b8f148ce32d5533a63fc178b56439d6b2ddba5694af0cbcd9d1115e0e1",
+    "qualname": "_grouped_foreach_copy_",
+    "sha256": "ce2db1ac0066b847114e19746e5403230d4c8f9574af88e356b12cb17f60b39f"
+  },
+  "sglang.srt.speculative.eagle_draft_cuda_graph_runner.EAGLEDraftCudaGraphRunner.execute": {
+    "def_line": 596,
+    "file": "sglang/srt/speculative/eagle_draft_cuda_graph_runner.py",
+    "first_line": 596,
+    "kind": "function",
+    "module_sha256": "882b3b322399a372dc5d5dfe8bf60220c0fbea4f67739c58887e9ef4cb3b45c1",
+    "qualname": "EAGLEDraftCudaGraphRunner.execute",
+    "sha256": "2a96f24c5d0d5b86c740b4b8a9be5737c26f3e5ec47601ed6b3b659ed8f7cd0f"
+  }
+}

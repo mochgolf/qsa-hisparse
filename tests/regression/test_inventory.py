@@ -96,7 +96,10 @@ def test_appendix_rows_are_inventory_rows():
     used = {row for _, _, row in appendix_a()}
     assert used, "Appendix A parsed empty"
     assert sorted(used - defined) == [], "Appendix A rows not defined in section 1"
-    assert defined - used == {"E09"}, "Unexpected plugin-only rows in section 1"
+    # Qwen4 chat compatibility and Ada TP1 paths extend the plugin after the
+    # reference fork. They have no fork hunk to map in Appendix A.
+    plugin_only = {"E09", "E10", "E11", "E12", "E13", "E14", "E15", "H09", "T06"}
+    assert defined - used == plugin_only, "Unexpected plugin-only rows in section 1"
 
 
 @pytest.mark.parametrize(

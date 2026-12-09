@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import os
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
@@ -63,13 +64,15 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     logger,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 from sglang_qsa_hisparse import scope
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels import fast_topk as _plugin_fast_topk
 from sglang_qsa_hisparse.kernels import qsa_sparse_attn as _plugin_sparse_attn
+from sglang_qsa_hisparse.kernels.qsa_decode_topk import stable_decode_topk_512
+from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
 from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     is_fp8_kv_dtype,
     qsa_sparse_attention,
@@ -79,6 +82,7 @@ from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     sparse_gqa_packed_decode_triton,
 )
 from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
+from sglang_qsa_hisparse.patches.model_compat.ada_small_bf16 import target_verify_uses_decode_math
 from sglang_qsa_hisparse.patching import attach_value, patch
 
 _BACKEND_MODULE = "sglang.srt.layers.attention.qwen_sparse_attn_backend"
@@ -1057,7 +1061,8 @@ def _forward_paged_attention(
             or self._is_speculative_paged_mode(forward_batch.forward_mode)
         )
     )
-    use_direct_kv = verify_graph or (
+    # Keep the selected P2 KV bytes and use the ordinary decode FA2 arithmetic.
+    use_direct_kv = (verify_graph and not target_verify_uses_decode_math()) or (
         use_sm89_split and os.environ.get("SGLANG_QSA_SM89_DIRECT_KV") == "1"
     )
     if (
@@ -1170,17 +1175,50 @@ def _forward_paged_attention(
             )
         else:
             flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
-            output = flash_attn_varlen_func(
-                q=q,
-                k=packed_k,
-                v=packed_v,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=1,
-                max_seqlen_k=topk,
-                softmax_scale=layer.scaling,
-                causal=True,
-            )
+            mode = forward_batch.forward_mode
+            if (
+                os.environ.get("SGLANG_QSA_TP1_ORDERED_ATTENTION") == "1"
+                and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+                and metadata.is_cuda_graph
+                and forward_batch.batch_size == 1
+                and q.shape[1:] == (16, 256)
+                and packed_k.shape == packed_v.shape
+                and packed_k.shape[1:] == (2, 256)
+                and q.dtype == packed_k.dtype == packed_v.dtype == torch.bfloat16
+                and packed_k.is_contiguous()
+                and packed_v.is_contiguous()
+                and cu_seqlens_k.is_contiguous()
+                and get_parallel().tp_size == 1
+                and torch.cuda.get_device_capability(q.device) == (8, 9)
+                and flash_attn_varlen_func.__module__
+                == "sglang.kernels.ops.attention.flash_attention"
+                and (
+                    target_verify_uses_decode_math()
+                    or (
+                        self.qsa_hisparse is None
+                        and (mode.is_decode() or mode.is_draft_extend_v2())
+                    )
+                )
+            ):
+                from sglang_qsa_hisparse.kernels.ada_ordered_attention import (
+                    ordered_packed_attention,
+                )
+
+                output = ordered_packed_attention(
+                    q.contiguous(), packed_k, packed_v, cu_seqlens_k, topk, layer.scaling
+                )
+            else:
+                output = flash_attn_varlen_func(
+                    q=q,
+                    k=packed_k,
+                    v=packed_v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=1,
+                    max_seqlen_k=topk,
+                    softmax_scale=layer.scaling,
+                    causal=True,
+                )
     if self.qsa_hisparse is not None:
         self.qsa_hisparse.capture_decode(
             layer,
@@ -1218,7 +1256,8 @@ patch(
         "model_compat (both; rule 2): qsa_hisparse.selected buffers, trtllm "
         "disabled under HiSparse, NVTX ranges, FP8 scratch dtype and descales "
         "(also on the reference read, production bdb935d70f), FA2 graph "
-        "wrapper, capture_decode. replace (171). Uses the plugin Q01 resolver, "
+        "wrapper, capture_decode. The TP1 parity scope also uses FA2 during "
+        "target verify. Uses the plugin Q01 resolver, "
         "A09 launcher, A11 packed decode, A12 reference and A01 "
         "is_fp8_kv_dtype. Copy: the reference's definition (production merged "
         "the pin's ROCm branch into its qsa.fa2_attention range). "
@@ -1274,6 +1313,8 @@ def _no_fused_kv_with_fp8_descales(original, self, q, k, v, layer, forward_batch
 
 # T02: deterministic stable top-k ---------------------------------------------
 
+_stable_prefill_selection = ContextVar("qsa_stable_prefill_selection", default=False)
+
 
 def _deterministic_inference() -> bool:
     # The fork's expression at every qsa_fast_topk call site (T02, T03).
@@ -1299,21 +1340,64 @@ def _deterministic_inference() -> bool:
         "model_compat: deterministic inference selects with the stable top-k "
         "(T01). around: accepts the fork's deterministic argument; when omitted "
         "it is computed with the fork's expression, which is exactly what each "
-        "fork caller passes (topk_transform, select_prefill_tokens, T03). False "
-        "delegates to the original. Fallback: replace topk_transform (24) and "
-        "select_prefill_tokens (61). " + _FUNCTION_SCOPE
-        + " The predicate is consulted only when deterministic is true."
+        "fork caller passes (topk_transform, select_prefill_tokens, T03). "
+        "T06 scopes a separate stable selector to TP1 P2 prefill without "
+        "enabling deterministic inference. " + _FUNCTION_SCOPE
     ),
 )
 def _qsa_fast_topk(original, logits, row_starts, row_ends, topk, deterministic=None):
     if deterministic is None:
         deterministic = _deterministic_inference()
+    if (
+        not deterministic
+        and _stable_prefill_selection.get()
+        and topk == 512
+        and not is_batch_invariant_mode_enabled()
+    ):
+        starts = row_starts.to(device=logits.device, dtype=torch.int32)
+        lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
+        return stable_prefill_topk_512(logits, lengths, starts)
     if not deterministic or not scope.target_model_active():
         return original(logits, row_starts, row_ends, topk)
     # Reference qsa/kernel.py:87-90.
     lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
     starts = row_starts.to(device=logits.device, dtype=torch.int32)
     return _qsa_stable_topk(logits, starts, lengths, topk)
+
+
+# T06: stable TP1 P2 prefill top-k -------------------------------------------
+
+
+@patch(
+    f"{_QSA}.qsa_indexer.QSAIndexer.select_prefill_tokens",
+    "around",
+    feature=MODEL_COMPAT,
+    row="T06",
+    depends=(
+        f"{_QSA}.kernel.qsa_fast_topk",
+        f"{_RUNTIME_CONTEXT}.get_parallel",
+    ),
+    reason=(
+        "The radix collector gives the sparse prefill softmax a different block "
+        "order across runs. Limit the stable block selector to the Qwen4 TP1 "
+        "P2 prefill indexer on Ada."
+    ),
+)
+def _stable_tp1_p2_prefill_topk(original, self, q, *args, **kwargs):
+    if (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
+        or not q.is_cuda
+        or self.block_topk != 512
+        or get_parallel().tp_size != 1
+        or torch.cuda.get_device_capability(q.device) != (8, 9)
+        or not scope.target_model_active()
+    ):
+        return original(self, q, *args, **kwargs)
+    token = _stable_prefill_selection.set(True)
+    try:
+        return original(self, q, *args, **kwargs)
+    finally:
+        _stable_prefill_selection.reset(token)
 
 
 # T03: select_decode_tokens ----------------------------------------------------
@@ -1353,14 +1437,17 @@ def select_decode_tokens(
     if use_fast_topk:
         # Decode rows start at zero, so compressed lengths double as row lengths;
         # skip the generic zero-fill + subtract.
-        from sglang.kernels.ops.attention.fast_topk import fast_topk
+        lengths = compressed_lengths.to(torch.int32)
+        if (
+            os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+            and get_parallel().tp_size == 1
+            and torch.cuda.get_device_capability(q.device) == (8, 9)
+        ):
+            block_indices = stable_decode_topk_512(logits, lengths)
+        else:
+            from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-        block_indices = fast_topk(
-            logits,
-            compressed_lengths.to(torch.int32),
-            topk=self.block_topk,
-            row_starts=None,
-        )
+            block_indices = fast_topk(logits, lengths, topk=self.block_topk, row_starts=None)
     else:
         row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
         block_indices = qsa_fast_topk(
@@ -1393,6 +1480,7 @@ patch(
         "sglang.kernels.ops.attention.fast_topk.fast_topk",
         f"{_RUNTIME_CONTEXT}.get_context",
         f"{_RUNTIME_CONTEXT}.get_exec",
+        f"{_RUNTIME_CONTEXT}.get_parallel",
     ),
     reason=(
         "model_compat: deterministic decode skips the JIT fast_topk and passes "
@@ -1402,9 +1490,11 @@ patch(
         "MQA call and folded into use_fast_topk, so min_scored_len (unscored "
         "short rows, unset logits past each row's length) is requested only "
         "when fast_topk selects; deterministic decode scores every row as in "
-        "the reference, since the stable top-k reads the logits. The inline "
-        "fast_topk import reads the module attribute, the T05 hook, whose "
-        "kernel (the reference's) also writes 0..length-1 for rows that fit k "
+        "the reference, since its stable top-k reads the logits. "
+        "TP1 P2 on Ada uses a stable radix collector with the same short-row "
+        "contract for decode and speculative verification. The inline "
+        "fast_topk import for other cases reads the T05 hook, whose kernel "
+        "(the reference's) also writes 0..length-1 for rows that fit k "
         "and reads nothing past a row's length. "
         "Per-layer indexer code without a backend reference: "
         + _FUNCTION_SCOPE

@@ -14,6 +14,8 @@ keeps the undecorated Python function.
 
 import importlib
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 import torch
@@ -43,6 +45,7 @@ if _is_cuda:
 
 _PINNED = "sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe"
 OP_NAME = "qsa_hisparse_fused_marlin_moe"
+_grouped_verify = ContextVar("qsa_sm89_grouped_verify_marlin", default=False)
 
 
 def swiglu_gpt_oss_sigmoid_alpha_contiguous(
@@ -400,6 +403,30 @@ fused_marlin_moe_op = register_custom_op(op_name=OP_NAME, out_shape="hidden_stat
     fused_marlin_moe
 )
 
+
+@contextmanager
+def grouped_verify_marlin():
+    token = _grouped_verify.set(True)
+    try:
+        yield
+    finally:
+        _grouped_verify.reset(token)
+
+
+def _dispatch_marlin(*args, **kwargs):
+    if not _grouped_verify.get():
+        return fused_marlin_moe_op(*args, **kwargs)
+
+    from sglang_qsa_hisparse.kernels.marlin_verify import marlin_verify_rows
+
+    hidden_states = kwargs["hidden_states"]
+    return marlin_verify_rows(
+        hidden_states, kwargs["w1"], kwargs["w2"], kwargs["w1_scale"], kwargs["w2_scale"],
+        kwargs["topk_ids"], kwargs["topk_weights"],
+        zero_copy_context.get_moe_output(hidden_states),
+    )
+
+
 patch(
     f"{_PINNED}.fused_marlin_moe",
     "replace",
@@ -440,6 +467,7 @@ patch(
         "moe_align_block_size_stable from sglang_qsa_hisparse.kernels.stable_align "
         "and moe_wna16_marlin_gemm from sglang_qsa_hisparse.kernels.marlin_moe "
         "(J01, its own JIT module). Main's no_combine option returns the existing "
-        "per-expert tensor before the reference reduction (RESOLVED J03)."
+        "per-expert tensor before the reference reduction (RESOLVED J03). "
+        "The D12 verify scope can select the three-row specialization."
     ),
-)(scoped(importlib.import_module(_PINNED).fused_marlin_moe, fused_marlin_moe_op))
+)(scoped(importlib.import_module(_PINNED).fused_marlin_moe, _dispatch_marlin))

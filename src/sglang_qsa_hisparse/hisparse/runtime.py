@@ -76,6 +76,7 @@ class _RequestCache(QSAHiSparseSingleRequest):
                 ring_v.zero_()
         self.handoff_event = None
         self.verify_done = None
+        self.draft_tail_done = None
 
     def make_state(self):
         self.adapter.slots.require(self.lease, "copying")
@@ -146,6 +147,11 @@ class QSAHiSparseRuntime:
         self.defer_verify_host_commit = (
             self.verify_graph_enabled and not self.strict
             and os.environ.get("SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT") == "1"
+        )
+        self.finish_verify_at_scheduler = (
+            self.defer_verify_host_commit
+            and self.geometry.tp_size == 1
+            and os.environ.get("SGLANG_QSA_TP1_VERIFY_SCHEDULER_COMMIT") == "1"
         )
         self.pending_verify_host_commit = None
         self.verify_host_indices = None
@@ -481,6 +487,10 @@ class QSAHiSparseRuntime:
             )
             self.verify_ring_start = self.slots.page_size + self.slots.staging_tokens
             self.verify_proposal_start = self.verify_ring_start + 5 * self.max_requests
+            hot_blocks = (
+                os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_BLOCKS")
+                if self.geometry.tp_size == 1 else None
+            )
             self.verify_cache = PackedVerifyCache(
                 self.host_slabs,
                 self.device,
@@ -488,6 +498,11 @@ class QSAHiSparseRuntime:
                 head_dim=self.geometry.head_dim,
                 verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
+                hot_blocks=int(hot_blocks) if hot_blocks is not None else None,
+                fifo=(
+                    self.geometry.tp_size == 1
+                    and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_FIFO") == "1"
+                ),
             )
             self.verify_commit = PackedVerifyCommit(
                 self.full,
@@ -2163,6 +2178,8 @@ class QSAHiSparseRuntime:
             events.append(state.verify_done)
         if state.handoff_event is not None:
             events.append(state.handoff_event)
+        if state.draft_tail_done is not None:
+            events.append(state.draft_tail_done)
         self.slots.drain(state.lease, terminal, events)
         self.record(
             "release_drained",

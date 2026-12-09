@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from sglang.srt.layers.attention.qsa.graph_metadata import launch_draft_graph_metadata
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
     build_pending_ring_slots,
@@ -11,7 +12,7 @@ from sglang_qsa_hisparse.patches.hisparse import index_ring
 
 
 @pytest.mark.parametrize("start", [128357, 128358, 128359])
-@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("width", [2, 3, 4, 5])
 def test_group_members_survive_the_whole_verify_write(monkeypatch, start, width):
     monkeypatch.setattr(index_ring, "pending_group_count", lambda: 2)
     request = torch.tensor([1])
@@ -44,8 +45,8 @@ def test_group_members_survive_the_whole_verify_write(monkeypatch, start, width)
     store(torch.arange(start_group, start))
     store(torch.arange(start, start + width))
     group_end = start_group + ratio - 1
-    if start + width > group_end:
-        assert members(group_end) == list(range(start_group, group_end + 1))
+    for end in range(group_end, start + width, ratio):
+        assert members(end) == list(range(end - ratio + 1, end + 1))
 
     # Accept the first row and overwrite the rejected suffix in the next window.
     next_start = start + 1
@@ -77,3 +78,38 @@ def test_graph_replay_ring_addresses_for_two_leases():
         ])
     assert slots.tolist() == expected_slots
     assert members.tolist() == expected_groups
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("draft_passes", [1, 2, 3])
+def test_fused_draft_metadata_matches_native_and_ring_remap(draft_passes):
+    full_page, ratio, pages = 64, 4, 2001
+    table = torch.arange(
+        4 * pages * full_page, device="cuda", dtype=torch.int32
+    ).view(4, -1)
+
+    def arguments():
+        def field(shape=(1,), dtype=torch.int32):
+            return torch.full(shape, -1, device="cuda", dtype=dtype)
+
+        buffers = tuple(
+            (field(), field(), field(), field(), field((1, pages)), field(),
+             field(dtype=torch.int64), field((1, ratio)), field())
+            for _ in range(draft_passes)
+        )
+        return (buffers, table, table.stride(0), pages, ratio, full_page)
+
+    expected, actual = arguments(), arguments()
+    seq_lens = torch.empty((1,), device="cuda", dtype=torch.int64)
+    req_pool = torch.empty((1,), device="cuda", dtype=torch.int32)
+    for length, req in ((0, 0), (3, 3), (4, 1), (7, 2), (8, 3), (127747, 2), (127748, 1)):
+        seq_lens.fill_(length)
+        req_pool.fill_(req)
+        launch_draft_graph_metadata(expected, seq_lens, req_pool, 1, 0)
+        for ref in expected[0]:
+            index_ring._remap(ref[5], ref[6], ref[7], 1, ratio)
+        index_ring._launch_widened_draft_metadata(actual, seq_lens, req_pool)
+        for out, ref in zip(actual[0], expected[0], strict=True):
+            for result, reference in zip(out, ref, strict=True):
+                torch.testing.assert_close(result, reference, atol=0, rtol=0)

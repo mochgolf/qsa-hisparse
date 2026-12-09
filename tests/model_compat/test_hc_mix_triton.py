@@ -18,14 +18,16 @@ HIDDEN_SIZE = 2560
 LOWRANK = 320
 
 
-def _make_inputs(num_tokens: int, dtype: torch.dtype):
+def _make_inputs(
+    num_tokens: int, dtype: torch.dtype, hidden_size: int = HIDDEN_SIZE, lowrank: int = LOWRANK
+):
     torch.manual_seed(0)
-    x = torch.randn(num_tokens, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda")
+    x = torch.randn(num_tokens, HC_COUNT * hidden_size, dtype=dtype, device="cuda")
     w_down = (
-        torch.randn(LOWRANK, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.02
+        torch.randn(lowrank, HC_COUNT * hidden_size, dtype=dtype, device="cuda") * 0.02
     )
     w_up = (
-        torch.randn(HC_COUNT * HIDDEN_SIZE, LOWRANK, dtype=dtype, device="cuda") * 0.02
+        torch.randn(HC_COUNT * hidden_size, lowrank, dtype=dtype, device="cuda") * 0.02
     )
     return x, w_down, w_up
 

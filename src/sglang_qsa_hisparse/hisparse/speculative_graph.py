@@ -33,6 +33,30 @@ _BIG = tl.constexpr(1 << 30)
 
 
 @triton.jit
+def _take_fifo_victims(Mark, Victim, State, lease, g, step, n_miss,
+                       HOT: tl.constexpr, BLOCK_U: tl.constexpr, BH: tl.constexpr):
+    cursor = tl.load(State + lease)
+    found = tl.full([], 0, tl.int32)
+    scanned = tl.full([], 0, tl.int32)
+    next_cursor = cursor
+    offset = tl.arange(0, BH)
+    while found < n_miss:
+        distance = scanned + offset
+        from_cache = distance < HOT
+        slot = (cursor + distance) % HOT
+        protected = tl.load(Mark + lease * HOT + slot, mask=from_cache, other=-1) == step
+        available = from_cache & ~protected
+        rank = found + tl.cumsum(available.to(tl.int32), axis=0) - 1
+        chosen = available & (rank < n_miss)
+        tl.store(Victim + g * BLOCK_U + rank, slot, mask=chosen)
+        final_slot = tl.max(tl.where(chosen & (rank == n_miss - 1), slot + 1, 0), axis=0)
+        next_cursor = tl.where(final_slot > 0, final_slot % HOT, next_cursor)
+        found += tl.sum(available.to(tl.int32), axis=0)
+        scanned += BH
+    tl.store(State + lease, next_cursor)
+
+
+@triton.jit
 def _resolve_verify_kernel(
     TopK,
     StrideTopK,
@@ -42,7 +66,7 @@ def _resolve_verify_kernel(
     SlotBlk,
     Mark,
     LRU,
-    LRUPar,
+    EvictionState,
     PlanSrc,
     PlanDst,
     PlanN,
@@ -62,8 +86,10 @@ def _resolve_verify_kernel(
     BH: tl.constexpr,
     ITEM_BYTES: tl.constexpr,
     TRACK_STATS: tl.constexpr,
+    FIFO: tl.constexpr,
+    DIRECT: tl.constexpr,
 ):
-    """Plan one request's unique old C4 blocks and update its exact LRU order."""
+    """Plan one request's unique old C4 blocks and protect the current hits."""
     g = tl.program_id(0)
     if g >= tl.load(Real):
         tl.store(PlanN + g, 0)
@@ -103,6 +129,27 @@ def _resolve_verify_kernel(
     selected_tail = in_tail & (tail_pos >= 0) & (tail_pos < complete_end)
     selected = selected_block | selected_tail
     block_id = tl.where(selected_tail, tail_pos // CR, pos // CR)
+    if DIRECT:
+        # Every host block has its own device slot. Only the first miss for
+        # each block reserves a copy, even when several verify rows select it.
+        block = tl.where(selected, block_id, 0).to(tl.int32)
+        cached = tl.load(BlkSlot + lease * MAXB + block, mask=selected, other=0)
+        miss = selected & (cached < 0)
+        step = tl.load(Step + lease) + 1
+        tl.store(Step + lease, step)
+        stamp = tl.atomic_xchg(Mark + lease * HOT + block, step, mask=miss, sem="relaxed")
+        first = miss & (stamp != step)
+        count = first.to(tl.int32)
+        rank = tl.cumsum(count, axis=0) - count
+        tl.store(BlkSlot + lease * MAXB + block, block, mask=first)
+        tl.store(PlanSrc + g * BLOCK_U + rank, block, mask=first)
+        tl.store(PlanDst + g * BLOCK_U + rank, block, mask=first)
+        n_miss = tl.sum(count, axis=0)
+        tl.store(PlanN + g, n_miss)
+        if TRACK_STATS:
+            tl.store(MissBytes + lease, n_miss.to(tl.int64) * ITEM_BYTES)
+        return
+
     sorted_blocks = tl.sort(tl.where(selected, block_id.to(tl.int32), _BIG))
     tl.store(Uniq + g * BLOCK_U + u, sorted_blocks)
     tl.debug_barrier()
@@ -117,7 +164,6 @@ def _resolve_verify_kernel(
     ).to(tl.int64)
     hit = unique & (cached_slot >= 0)
     miss = unique & (cached_slot < 0)
-    n_hit = tl.sum(hit.to(tl.int32), axis=0)
     n_miss = tl.sum(miss.to(tl.int32), axis=0)
     # A real lease is present once in the batch, so its planner also owns
     # the hit-mark epoch for the current layer.
@@ -126,40 +172,44 @@ def _resolve_verify_kernel(
     tl.store(Mark + lease * HOT + cached_slot, step, mask=hit)
     tl.debug_barrier()
 
-    # LRU is least-to-most recent and double buffered. Hits move to the tail;
-    # misses evict the least-recent slots outside the current union.
-    parity = tl.load(LRUPar + lease)
-    # LRU points at [2, num_leases, HOT].
-    current_lru = LRU + (parity * NR + lease) * HOT
-    next_lru = LRU + ((1 - parity) * NR + lease) * HOT
-    carry_nonhit = tl.full([], 0, tl.int32)
-    carry_hit = tl.full([], 0, tl.int32)
-    for c0 in range(0, HOT, BH):
-        i = c0 + tl.arange(0, BH)
-        in_hot = i < HOT
-        slot_id = tl.load(current_lru + i, mask=in_hot, other=0).to(tl.int64)
-        is_hit = (
-            tl.load(Mark + lease * HOT + slot_id, mask=in_hot, other=-1) == step
-        ) & in_hot
-        is_nonhit = (~is_hit) & in_hot
-        nonhit_i = is_nonhit.to(tl.int32)
-        hit_i = is_hit.to(tl.int32)
-        nonhit_rank = tl.cumsum(nonhit_i, axis=0) - nonhit_i + carry_nonhit
-        hit_rank = tl.cumsum(hit_i, axis=0) - hit_i + carry_hit
-        evict = is_nonhit & (nonhit_rank < n_miss)
-        new_pos = tl.where(
-            is_hit,
-            HOT - n_hit - n_miss + hit_rank,
-            tl.where(evict, HOT - n_miss + nonhit_rank, nonhit_rank - n_miss),
-        )
-        tl.store(next_lru + new_pos, slot_id.to(tl.int32), mask=in_hot)
-        tl.store(Victim + g * BLOCK_U + nonhit_rank, slot_id.to(tl.int32), mask=evict)
-        carry_nonhit += tl.sum(nonhit_i, axis=0)
-        carry_hit += tl.sum(hit_i, axis=0)
-    tl.store(LRUPar + lease, 1 - parity)
+    if FIFO:
+        # The cursor advances only far enough to accommodate this verify's misses.
+        _take_fifo_victims(Mark, Victim, EvictionState, lease, g, step, n_miss,
+                           HOT, BLOCK_U, BH)
+    else:
+        # Hits move to the tail of the least-to-most-recent, double-buffered LRU.
+        n_hit = tl.sum(hit.to(tl.int32), axis=0)
+        parity = tl.load(EvictionState + lease)
+        current_lru = LRU + (parity * NR + lease) * HOT
+        next_lru = LRU + ((1 - parity) * NR + lease) * HOT
+        carry_nonhit = tl.full([], 0, tl.int32)
+        carry_hit = tl.full([], 0, tl.int32)
+        for c0 in range(0, HOT, BH):
+            i = c0 + tl.arange(0, BH)
+            in_hot = i < HOT
+            slot_id = tl.load(current_lru + i, mask=in_hot, other=0).to(tl.int64)
+            is_hit = (
+                tl.load(Mark + lease * HOT + slot_id, mask=in_hot, other=-1) == step
+            ) & in_hot
+            is_nonhit = (~is_hit) & in_hot
+            nonhit_i = is_nonhit.to(tl.int32)
+            hit_i = is_hit.to(tl.int32)
+            nonhit_rank = tl.cumsum(nonhit_i, axis=0) - nonhit_i + carry_nonhit
+            hit_rank = tl.cumsum(hit_i, axis=0) - hit_i + carry_hit
+            evict = is_nonhit & (nonhit_rank < n_miss)
+            new_pos = tl.where(
+                is_hit,
+                HOT - n_hit - n_miss + hit_rank,
+                tl.where(evict, HOT - n_miss + nonhit_rank, nonhit_rank - n_miss),
+            )
+            tl.store(next_lru + new_pos, slot_id.to(tl.int32), mask=in_hot)
+            tl.store(Victim + g * BLOCK_U + nonhit_rank, slot_id.to(tl.int32), mask=evict)
+            carry_nonhit += tl.sum(nonhit_i, axis=0)
+            carry_hit += tl.sum(hit_i, axis=0)
+        tl.store(EvictionState + lease, 1 - parity)
     tl.debug_barrier()
 
-    # Sorted misses consume the evicted slots in LRU order.
+    # Sorted misses consume the selected victims in eviction order.
     miss_i = miss.to(tl.int32)
     miss_rank = tl.cumsum(miss_i, axis=0) - miss_i
     new_slot = tl.load(
@@ -359,6 +409,8 @@ class PackedVerifyCache:
         heads: local KV-head count in each raw token row.
         head_dim: per-head dimension. The row byte count must be 8-byte aligned.
         verify_width: fixed number of target query rows per request.
+        hot_blocks: packed C4 slots per layer and lease.
+        fifo: evict in circular slot order while protecting the current hits.
         refetch_stats: allocate ``miss_bytes[layer, lease]`` device counters.
 
     ``gather`` takes one committed length and physical lease slot per request.
@@ -378,6 +430,8 @@ class PackedVerifyCache:
         head_dim: int,
         verify_width: int = 2,
         refetch_stats: bool = False,
+        hot_blocks: int | None = None,
+        fifo: bool = False,
     ):
         if (
             host_slabs.device.type != "cpu"
@@ -406,12 +460,13 @@ class PackedVerifyCache:
         if self.device.type == "cuda" and not host_slabs.is_pinned():
             raise ValueError("CUDA UVA reads require pinned host_slabs")
 
-        self.hot_blocks = _HOT_BLOCKS
+        self.hot_blocks = _HOT_BLOCKS if hot_blocks is None else hot_blocks
+        self.fifo = fifo
         self.row_words = self.row_bytes // 8
         self.item_words = self.item_bytes // 8
         self.verify_width = verify_width
         max_selected = verify_width * (_BLOCK_TOPK + _EXTRA_COLUMNS)
-        if verify_width not in (2, 3) or max_selected > self.hot_blocks:
+        if verify_width not in (2, 3, 4, 5) or max_selected > self.hot_blocks:
             raise ValueError("verify query union must fit the per-lease hot cache")
         self.block_u = triton.next_power_of_2(max_selected)
         dev = self.device
@@ -429,13 +484,14 @@ class PackedVerifyCache:
             (self.num_layers, self.num_leases, self.hot_blocks), -1, **i32
         )
         self.mark = torch.full_like(self.slot_blk, -1)
-        initial_lru = torch.arange(self.hot_blocks, **i32)
-        self.lru = initial_lru.view(1, 1, 1, -1).expand(
-            self.num_layers, 2, self.num_leases, self.hot_blocks
-        ).clone()
-        self.lru_par = torch.zeros(
-            (self.num_layers, self.num_leases), **i32
-        )
+        if fifo:
+            self.lru = torch.empty(0, **i32)
+        else:
+            initial_lru = torch.arange(self.hot_blocks, **i32)
+            self.lru = initial_lru.view(1, 1, 1, -1).expand(
+                self.num_layers, 2, self.num_leases, self.hot_blocks
+            ).clone()
+        self.eviction_state = torch.zeros((self.num_layers, self.num_leases), **i32)
         self.step = torch.zeros((self.num_layers, self.num_leases), **i32)
         self.plan_src = torch.zeros(
             (self.num_leases, self.block_u), **i32
@@ -463,10 +519,11 @@ class PackedVerifyCache:
         self.blk_slot[:, slot].fill_(-1)
         self.slot_blk[:, slot].fill_(-1)
         self.mark[:, slot].fill_(-1)
-        self.lru[:, :, slot].copy_(
-            torch.arange(self.hot_blocks, dtype=torch.int32, device=self.device)
-        )
-        self.lru_par[:, slot].zero_()
+        if not self.fifo:
+            self.lru[:, :, slot].copy_(
+                torch.arange(self.hot_blocks, dtype=torch.int32, device=self.device)
+            )
+        self.eviction_state[:, slot].zero_()
         self.errors[:, slot].zero_()
         if self.miss_bytes is not None:
             self.miss_bytes[:, slot].zero_()
@@ -574,8 +631,8 @@ class PackedVerifyCache:
             self.blk_slot[layer_idx],
             self.slot_blk[layer_idx],
             self.mark[layer_idx],
-            self.lru[layer_idx],
-            self.lru_par[layer_idx],
+            self.lru if self.fifo else self.lru[layer_idx],
+            self.eviction_state[layer_idx],
             self.plan_src,
             self.plan_dst,
             self.plan_n,
@@ -595,6 +652,8 @@ class PackedVerifyCache:
             BH=_LRU_TILE,
             ITEM_BYTES=self.item_bytes,
             TRACK_STATS=track_stats,
+            FIFO=self.fifo,
+            DIRECT=self.fifo and self.hot_blocks >= self.num_blocks,
             num_warps=8,
         )
 

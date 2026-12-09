@@ -102,6 +102,18 @@ def _compact_draft_head(_result, worker):
     with torch.device(weight.device):
         compact = ParallelLMHead(len(ids), weight.shape[1], params_dtype=weight.dtype)
     _copy_head_rows(target_head, compact, ids)
+    if (
+        os.environ.get("SGLANG_QSA_TP1_INT8_DRAFT_HEAD") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and parallel.tp_size == 1
+        and compact.weight.shape[1] == 2048
+        and compact.weight.shape[0] % 8 == 0
+        and torch.cuda.get_device_capability(weight.device) == (8, 9)
+    ):
+        from sglang_qsa_hisparse.kernels.ada_draft_head import quantize_draft_head
+
+        compact._qsa_int8_draft_head = quantize_draft_head(compact.weight)
+        logger.info("Qwen4 MTP uses INT8 for the compact proposal head")
 
     # The native EAGLE worker maps compact proposal indices back to target IDs.
     # Leave the original shared object and target logits processor untouched.
