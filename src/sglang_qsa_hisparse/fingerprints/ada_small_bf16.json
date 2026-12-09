@@ -1,4 +1,31 @@
 {
+  "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels.GPTQMarlinMoEKernel.apply": {
+    "def_line": 313,
+    "file": "sglang/srt/hardware_backend/gpu/quantization/gptq_kernels.py",
+    "first_line": 313,
+    "kind": "function",
+    "module_sha256": "4134148fcc97957eee13f0e3f4b0bd4ddaca52a5fd36ccc81e8b43c8242493a7",
+    "qualname": "GPTQMarlinMoEKernel.apply",
+    "sha256": "ed630967e9f0285b52101669dfd549b5e11317bd1216b133f6f59615028d0d26"
+  },
+  "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin": {
+    "def_line": 116,
+    "file": "sglang/srt/layers/moe/moe_runner/marlin.py",
+    "first_line": 115,
+    "kind": "function",
+    "module_sha256": "6d3f40467bae1a34a289b8c9958a91c252b953b34c537348e443ac2f74122efa",
+    "qualname": "fused_experts_none_to_marlin",
+    "sha256": "d2e94f6b95731c6b3246c80cc736f1bede5b088baeb60b1fe321d241c817c0f6"
+  },
+  "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch": {
+    "def_line": 156,
+    "file": "sglang/srt/layers/moe/token_dispatcher/standard.py",
+    "first_line": 156,
+    "kind": "function",
+    "module_sha256": "6c9841c65cfebe1a86a59bc74cd3db78d2d931032530d689b868932f80cb3f37",
+    "qualname": "StandardDispatcher.dispatch",
+    "sha256": "d14118b55ce617db5753d93171d56d0119e73681fdd07441064c17ae73e4663c"
+  },
   "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod.apply": {
     "def_line": 608,
     "file": "sglang/srt/layers/quantization/unquant.py",

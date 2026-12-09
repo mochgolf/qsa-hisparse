@@ -29,7 +29,7 @@ from sglang_qsa_hisparse.patches.model_compat import (
 
 FUSED_MARLIN_MOE = "sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe.fused_marlin_moe"
 REPLACE_COPIES = {
-    FUSED_MARLIN_MOE: marlin.fused_marlin_moe_op,
+    FUSED_MARLIN_MOE: marlin._dispatch_marlin,
     "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels.GPTQMarlinMoEKernel"
     ".process_weights_after_loading": (
         quantization.ForkGPTQMarlinMoEKernel.process_weights_after_loading
@@ -89,6 +89,13 @@ def test_scoped_never_guesses(monkeypatch):
     with pytest.raises(scope.ScopeUndecidable):
         dispatch(1)
     assert len(calls) == 2
+
+
+def test_marlin_dispatch_uses_reference_copy_outside_grouped_verify(monkeypatch):
+    calls = []
+    monkeypatch.setattr(marlin, "fused_marlin_moe_op", lambda **kw: calls.append(kw))
+    marlin._dispatch_marlin(hidden_states="input")
+    assert calls == [{"hidden_states": "input"}]
 
 
 # Z04 -------------------------------------------------------------------------

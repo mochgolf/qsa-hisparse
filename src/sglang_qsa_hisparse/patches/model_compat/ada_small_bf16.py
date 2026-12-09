@@ -5,7 +5,7 @@ from contextvars import ContextVar
 
 import torch
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod, UnquantizedLinearMethod
-from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
 from sglang_qsa_hisparse.kernels.ada_gdn_verify import packed_gdn_verify
@@ -49,6 +49,7 @@ _VERIFY_PLANS = {
 
 # Native split width and measured unroll for the BF16 verify weight shapes.
 _PARITY_PROJECTION_PLANS = {
+    (256, 2048): (32, 8),    # Expert router
     (640, 2048): (32, 16),    # QSA indexer
     (1024, 2048): (16, 16),  # Shared expert gate and up
     (2048, 2048): (16, 16),  # PLE value
@@ -300,8 +301,11 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
     depends=(
         "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
         "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream",
+        "sglang.srt.hardware_backend.gpu.quantization.gptq_kernels.GPTQMarlinMoEKernel.apply",
+        "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin",
+        "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch",
     ),
-    reason="Keep routed Marlin on single-token groups while sharing the dense projection across rows.",
+    reason="Keep native single-row Marlin partitions while sharing projection and verify launches across rows.",
 )
 def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
     if (
@@ -310,5 +314,65 @@ def _target_routed_experts(original, self, hidden_states, *, defer_finalize=Fals
         and hidden_states.dtype == torch.bfloat16
         and not defer_finalize
     ):
+        if _supports_grouped_verify_marlin(self, hidden_states):
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+            from sglang_qsa_hisparse.patches.model_compat.marlin import grouped_verify_marlin
+
+            router_logits, _ = self.gate(hidden_states)
+            topk = self.topk(hidden_states, router_logits)
+            if (
+                isinstance(topk, StandardTopKOutput)
+                and topk.topk_ids.shape == topk.topk_weights.shape == (3, 8)
+                and topk.topk_ids.dtype == torch.int32
+                and topk.topk_weights.dtype == torch.float32
+                and topk.topk_ids.is_contiguous()
+                and topk.topk_weights.is_contiguous()
+            ):
+                with grouped_verify_marlin():
+                    return self.experts(hidden_states, topk)
         return torch.cat([original(self, row) for row in hidden_states.split(1)], dim=0)
     return original(self, hidden_states, defer_finalize=defer_finalize)
+
+
+def _supports_grouped_verify_marlin(block, hidden_states):
+    if (
+        os.environ.get("SGLANG_QSA_TP1_VERIFY_GROUPED_MARLIN") != "1"
+        or block.enable_shared_expert_fusion
+        or not hidden_states.is_contiguous()
+        or get_exec().deterministic.enable_deterministic_inference
+        or torch.cuda.get_device_properties(hidden_states.device).multi_processor_count != 128
+    ):
+        return False
+
+    from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import GPTQMarlinMoEKernel
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    experts = block.experts
+    kernel = getattr(getattr(experts, "scheme", None), "kernel", None)
+    if (
+        type(kernel) is not GPTQMarlinMoEKernel
+        or experts.moe_tp_size != 1
+        or experts.moe_ep_size != 1
+        or not experts.runner_backend.is_marlin()
+        or not get_moe_a2a_backend().is_none()
+    ):
+        return False
+    qconfig = kernel.quant_config
+    runner = kernel.moe_runner_config
+    return (
+        qconfig.weight_bits == 4
+        and qconfig.group_size == 128
+        and qconfig.is_sym
+        and not qconfig.desc_act
+        and kernel.is_k_full
+        and runner.is_gated
+        and runner.activation == "silu"
+        and runner.swiglu_limit is None
+        and runner.gemm1_alpha is None
+        and runner.routed_scaling_factor in (None, 1.0)
+        and not runner.no_combine
+        and experts.w13_qweight.shape == (256, 128, 2048)
+        and experts.w2_qweight.shape == (256, 32, 4096)
+        and experts.w13_scales.dtype == experts.w2_scales.dtype == torch.bfloat16
+    )

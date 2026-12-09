@@ -403,11 +403,20 @@ def test_marlin_op_wrapper_differs_from_the_fork_only_by_listed_edits():
     assert _sha256(_revert(body, MARLIN_OP_EDITS)) == MARLIN_OP_SHA256
 
 
-def test_marlin_headers_equal_the_fork_byte_for_byte():
+def test_marlin_headers_match_the_fork_after_the_reusable_row_declaration():
     folder = KERNELS / "csrc" / "marlin_moe"
     assert sorted(p.name for p in folder.iterdir()) == sorted(MARLIN_HEADERS)
     for name, blob in MARLIN_HEADERS.items():
-        assert _blob_id((folder / name).read_bytes()) == blob, name
+        source = (folder / name).read_bytes()
+        if name == "marlin_template.h":
+            assert source.count(b"QSA_MARLIN_ROW_DECL(") == 2
+            source = source.replace(
+                b"#ifndef QSA_MARLIN_ROW_DECL\n#define QSA_MARLIN_ROW_DECL __global__ void Marlin\n#endif\n\n",
+                b"",
+            )
+            source = source.replace(b"QSA_MARLIN_ROW_DECL(", b"__global__ void Marlin(")
+            source = source.removesuffix(b"\n#undef QSA_MARLIN_ROW_DECL\n")
+        assert _blob_id(source) == blob, name
 
 
 def test_fast_topk_op_wrapper_differs_from_the_reference_only_by_listed_edits():

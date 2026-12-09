@@ -27,6 +27,10 @@
 #include "stripe_schedule.h"
 #include <type_traits>
 
+#ifndef QSA_MARLIN_ROW_DECL
+#define QSA_MARLIN_ROW_DECL __global__ void Marlin
+#endif
+
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)                                        \
   static_assert(                                                                         \
       std::is_same<scalar_t, half>::value || std::is_same<scalar_t, nv_bfloat16>::value, \
@@ -59,7 +63,7 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kDeterministicReduce = false
     >
-__global__ void Marlin(
+QSA_MARLIN_ROW_DECL(
     const int4* __restrict__ A,                              // fp16 input matrix of shape mxk
     const int4* __restrict__ B,                              // 4bit quantized weight matrix of shape kxn
     int4* __restrict__ C,                                    // fp16 output buffer of shape mxn
@@ -303,7 +307,7 @@ template <
     const bool kHasBias,                 // has per-expert bias
     const bool kDeterministicReduce = false
     >
-__global__ void Marlin(
+QSA_MARLIN_ROW_DECL(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
     int4* __restrict__ C,        // fp16 output buffer of shape mxn
@@ -1918,3 +1922,5 @@ __global__ void Marlin(
 #endif
 
 }  // namespace sglang
+
+#undef QSA_MARLIN_ROW_DECL
