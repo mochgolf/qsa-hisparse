@@ -7,6 +7,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod, UnquantizedLinearMethod
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
 from sglang_qsa_hisparse.features import MODEL_COMPAT
@@ -237,6 +238,7 @@ def _gdn_input_projection(original, self, hidden_states):
     depends=(
         "sglang.kernels.ops.attention.triton_gdn_fused_proj.fused_qkvzba_split_reshape_cat_contiguous",
         "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+        "sglang.srt.model_executor.forward_context.get_attn_backend",
     ),
     reason="Emit the GDN verify projection in consumer layout with cache hints for streaming BF16 weights.",
 )
@@ -245,10 +247,14 @@ def _gdn_verify_forward(original, self, hidden_states, forward_batch):
         not target_verify_uses_decode_math()
         or not forward_batch.forward_mode.is_target_verify()
         or os.environ.get("SGLANG_QSA_TP1_GDN_INPUT_EPILOGUE") != "1"
-        or envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
         or is_dp_attention_enabled()
     ):
         return original(self, hidden_states, forward_batch)
+    if envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get():
+        backend = get_attn_backend()
+        linear_backend = getattr(backend, "linear_attn_backend", backend)
+        if getattr(linear_backend, "supports_packed_verify", False):
+            return original(self, hidden_states, forward_batch)
 
     weight = self._fused_in_proj_weight
     if (

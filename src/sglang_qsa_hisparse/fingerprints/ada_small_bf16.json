@@ -53,6 +53,15 @@
     "qualname": "UnquantizedLinearMethod.apply",
     "sha256": "ec5645abbd546d5a10b2d19f07f65750ac5f05e0944c9dfb788d2e59c60713f5"
   },
+  "sglang.srt.model_executor.forward_context.get_attn_backend": {
+    "def_line": 74,
+    "file": "sglang/srt/model_executor/forward_context.py",
+    "first_line": 74,
+    "kind": "function",
+    "module_sha256": "3f1245d8d767af6f704858e7523c7a828916f06fedbdff16eb0b368ca8e100eb",
+    "qualname": "get_attn_backend",
+    "sha256": "e44b17470caf05bff3d2c8dfaebfa9f5407ca6be10626ad9f68c43a788dec66b"
+  },
   "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward": {
     "def_line": 1000,
     "file": "sglang/srt/models/qwen3_5.py",
