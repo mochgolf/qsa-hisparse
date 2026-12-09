@@ -62,7 +62,7 @@ def _early_verify_scope(original, self, batch, *, overlap):
         or batch.reqs[0].grammar is not None
         or not getattr(coordinator, "uses_qsa_hisparse_leases", False)
         or not coordinator.adapter.finish_verify_at_scheduler
-        or coordinator.adapter.verify_width != 3
+        or coordinator.adapter.verify_width not in (3, 4, 5)
     ):
         with original(self, batch, overlap=overlap):
             yield
@@ -175,7 +175,7 @@ def _reuse_reserved_draft_pages(original, batch):
         or batch.seq_lens_cpu is None
         or not getattr(coordinator, "uses_qsa_hisparse_leases", False)
         or not coordinator.adapter.finish_verify_at_scheduler
-        or coordinator.adapter.verify_width != 3
+        or coordinator.adapter.verify_width not in (3, 4, 5)
         or batch.tree_cache.supports_swa()
         or batch.sampling_info.penalizer_orchestrator.is_required
     ):

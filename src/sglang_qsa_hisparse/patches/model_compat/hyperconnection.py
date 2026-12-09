@@ -184,7 +184,7 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
         # One partial per original 256-wide K tile, accumulated in tile order.
         return fork_hc_mix.fused_hc_mix_sm89_ordered(
             hyper_input_normed, w_down, w_up,
-            block_j=block_j if three_rows else 32,
+            block_j=block_j if 3 <= hyper_input_normed.shape[0] <= 5 else 32,
             packed_down=packed_down,
         )
     return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)

@@ -1,4 +1,4 @@
-"""Three-row Ada verification using the native single-row Marlin split-K."""
+"""Small-batch Ada verification using the native single-row Marlin split-K."""
 
 import logging
 from pathlib import Path
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 def _module():
     path = Path(__file__).parent / "csrc" / "marlin_verify.cuh"
     module = load_jit(
-        "qsa_ada_marlin_verify_three_rows",
+        "qsa_ada_marlin_verify_rows",
         cuda_files=[str(path)],
         cuda_wrappers=[
             ("gate_up", "QsaMarlinVerify::run<false>"),
@@ -23,7 +23,7 @@ def _module():
         ],
         extra_include_paths=[str(KERNEL_PATH / "csrc" / "gemm" / "marlin")],
     )
-    logger.info("Loaded three-row Ada Marlin target verify kernels")
+    logger.info("Loaded grouped Ada Marlin target verify kernels")
     return module
 
 
@@ -38,21 +38,22 @@ def _align_verify_routes(ids, sorted_ids, experts, counts):
     tl.store(counts + row, 64)
 
 
-def marlin_verify_three_rows(hidden_states, w13, w2, scales13, scales2, ids, weights, output):
+def marlin_verify_rows(hidden_states, w13, w2, scales13, scales2, ids, weights, output):
     from sgl_kernel import moe_sum_reduce
     from sglang.kernels.ops.activation.activation import silu_and_mul
 
     device = hidden_states.device
-    sorted_ids = torch.empty((3, 64), dtype=torch.int32, device=device)
+    rows = hidden_states.shape[0]
+    sorted_ids = torch.empty((rows, 64), dtype=torch.int32, device=device)
     experts = torch.empty_like(ids)
-    counts = torch.empty((3,), dtype=torch.int32, device=device)
-    _align_verify_routes[(3,)](ids, sorted_ids, experts, counts, num_warps=1)
+    counts = torch.empty((rows,), dtype=torch.int32, device=device)
+    _align_verify_routes[(rows,)](ids, sorted_ids, experts, counts, num_warps=1)
 
-    locks = torch.zeros((3, 512), dtype=torch.int32, device=device)
-    scratch = torch.empty((3, 2 * 2048 * 64), dtype=torch.float32, device=device)
-    fused = hidden_states.new_empty((24, 1024))
-    activation = hidden_states.new_empty((24, 512))
-    routed = hidden_states.new_empty((24, 2048))
+    locks = torch.zeros((rows, 512), dtype=torch.int32, device=device)
+    scratch = torch.empty((rows, 2 * 2048 * 64), dtype=torch.float32, device=device)
+    fused = hidden_states.new_empty((rows * 8, 1024))
+    activation = hidden_states.new_empty((rows * 8, 512))
+    routed = hidden_states.new_empty((rows * 8, 2048))
     state = scratch, locks, sorted_ids, experts, counts, weights
     module = _module()
     module.gate_up(hidden_states, w13, scales13, fused, *state)
@@ -60,5 +61,5 @@ def marlin_verify_three_rows(hidden_states, w13, w2, scales13, scales2, ids, wei
     module.down(activation, w2, scales2, routed, *state)
     if output is None:
         output = torch.empty_like(hidden_states)
-    moe_sum_reduce(routed.view(3, 8, 2048), output, 1.0)
+    moe_sum_reduce(routed.view(rows, 8, 2048), output, 1.0)
     return output

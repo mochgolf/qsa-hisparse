@@ -444,7 +444,7 @@ class PackedVerifyCache:
         self.item_words = self.item_bytes // 8
         self.verify_width = verify_width
         max_selected = verify_width * (_BLOCK_TOPK + _EXTRA_COLUMNS)
-        if verify_width not in (2, 3) or max_selected > self.hot_blocks:
+        if verify_width not in (2, 3, 4, 5) or max_selected > self.hot_blocks:
             raise ValueError("verify query union must fit the per-lease hot cache")
         self.block_u = triton.next_power_of_2(max_selected)
         dev = self.device

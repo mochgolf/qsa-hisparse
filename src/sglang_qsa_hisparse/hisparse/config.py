@@ -72,15 +72,16 @@ def speculative_width(args):
     algorithm = getattr(args, "speculative_algorithm", None)
     if algorithm is None:
         return 0
-    recipe = (
-        algorithm,
-        args.speculative_eagle_topk,
-        args.speculative_num_steps,
-        args.speculative_num_draft_tokens,
-    )
-    if recipe not in (("EAGLE", 1, 1, 2), ("EAGLE", 1, 2, 3)):
-        raise ValueError("QSA P2 speculative decode requires EAGLE with 1 or 2 top-1 draft steps")
-    return args.speculative_num_draft_tokens
+    steps = args.speculative_num_steps
+    width = args.speculative_num_draft_tokens
+    if (
+        algorithm != "EAGLE"
+        or args.speculative_eagle_topk != 1
+        or steps not in (1, 2, 3, 4)
+        or width != steps + 1
+    ):
+        raise ValueError("QSA P2 speculative decode requires a top-1 EAGLE chain")
+    return width
 
 
 def validate_configuration(
@@ -98,6 +99,14 @@ def validate_configuration(
     verify_width = speculative_width(args) if p2 else 0
     if verify_width and geometry.profile != "qwen4_moe":
         raise ValueError("QSA P2 speculative decode requires the Qwen4 MoE profile")
+    if verify_width > 3 and (
+        geometry.tp_size != 1
+        or not graph
+        or os.environ.get("SGLANG_QSA_TP1_VERIFY_PARITY") != "1"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (8, 9)
+    ):
+        raise ValueError("QSA P2 chains wider than three rows require TP1 Ada verify graphs")
     if verify_width and budget:
         raise ValueError("QSA host prefixes do not store the MTP draft's KV history")
     if graph and not (geometry.profile == "legacy_tp2" or verify_width):

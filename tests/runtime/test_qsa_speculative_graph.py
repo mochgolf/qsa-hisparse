@@ -129,7 +129,10 @@ def test_fifo_wrap_preserves_hits_and_gathers_the_correct_kv():
 
 @pytest.mark.parametrize(
     "width,lengths,counts",
-    [(2, [7, 6], [2, 1]), (3, [7, 6], [3, 1]), (3, [7, 5], [2, 3])],
+    [
+        (2, [7, 6], [2, 1]), (3, [7, 6], [3, 1]), (3, [7, 5], [2, 3]),
+        (4, [7, 5], [4, 4]), (5, [7, 5], [5, 4]),
+    ],
 )
 def test_verify_graph_commit_preserves_the_old_tail_before_ring_wrap(width, lengths, counts):
     device = torch.device("cuda", torch.cuda.current_device())

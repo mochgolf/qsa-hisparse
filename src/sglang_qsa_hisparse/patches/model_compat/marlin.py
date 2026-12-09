@@ -417,10 +417,10 @@ def _dispatch_marlin(*args, **kwargs):
     if not _grouped_verify.get():
         return fused_marlin_moe_op(*args, **kwargs)
 
-    from sglang_qsa_hisparse.kernels.marlin_verify import marlin_verify_three_rows
+    from sglang_qsa_hisparse.kernels.marlin_verify import marlin_verify_rows
 
     hidden_states = kwargs["hidden_states"]
-    return marlin_verify_three_rows(
+    return marlin_verify_rows(
         hidden_states, kwargs["w1"], kwargs["w2"], kwargs["w1_scale"], kwargs["w2_scale"],
         kwargs["topk_ids"], kwargs["topk_weights"],
         zero_copy_context.get_moe_output(hidden_states),

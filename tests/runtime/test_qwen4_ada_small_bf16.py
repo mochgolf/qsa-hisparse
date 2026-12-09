@@ -61,7 +61,8 @@ def test_gdn_verify_forward_uses_original_for_other_modes(monkeypatch, mode):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gdn_input_epilogue_matches_native_single_row_gemvs_and_unpack():
+@pytest.mark.parametrize("rows", [3, 4, 5])
+def test_gdn_input_epilogue_matches_native_single_row_gemvs_and_unpack(rows):
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         fused_qkvzba_split_reshape_cat_contiguous,
     )
@@ -71,7 +72,7 @@ def test_gdn_input_epilogue_matches_native_single_row_gemvs_and_unpack():
         pytest.skip("requires Ada")
     rng = torch.Generator(device="cuda").manual_seed(913)
     weight = torch.randn((12352, 2048), device="cuda", generator=rng).bfloat16()
-    inputs = torch.randn((3, 2048), device="cuda", generator=rng).bfloat16()
+    inputs = torch.randn((rows, 2048), device="cuda", generator=rng).bfloat16()
     expected = torch.cat([bf16_gemm_dispatch(row, weight, None) for row in inputs.split(1)])
     expected = fused_qkvzba_split_reshape_cat_contiguous(
         expected[:, :12288], expected[:, 12288:], 16, 32, 128, 128,
@@ -117,7 +118,8 @@ def test_target_verify_plan_preserves_the_bf16_dot_on_three_rows(shape):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
+@pytest.mark.parametrize("width", [3, 4, 5])
+def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot(width):
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_packed_decode,
     )
@@ -130,15 +132,15 @@ def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
     def bf16(shape):
         return torch.randn(shape, device="cuda", generator=rng).to(torch.bfloat16)
 
-    mixed_qkv = bf16((3, 8192))
-    a, b = bf16((3, 32)), bf16((3, 32))
+    mixed_qkv = bf16((width, 8192))
+    a, b = bf16((width, 32)), bf16((width, 32))
     A_log, bias = bf16((32,)).float(), bf16((32,))
     state = bf16((2, 32, 128, 128)).float() * 0.125
     initial = state.clone()
-    snapshots = state.new_zeros((2, 3, 32, 128, 128))
-    expected = mixed_qkv.new_empty((1, 3, 32, 128))
+    snapshots = state.new_zeros((2, width, 32, 128, 128))
+    expected = mixed_qkv.new_empty((1, width, 32, 128))
     slot = torch.tensor([1], dtype=torch.int32, device="cuda")
-    for step in range(3):
+    for step in range(width):
         out = mixed_qkv.new_empty((1, 1, 32, 128))
         rows = slice(step, step + 1)
         fused_recurrent_gated_delta_rule_packed_decode(
@@ -148,13 +150,13 @@ def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
         snapshots[1, step].copy_(state[1])
         expected[:, step:step + 1].copy_(out)
 
-    q, k, v = (part.reshape(1, 3, -1, 128) for part in mixed_qkv.split((2048, 2048, 4096), dim=1))
+    q, k, v = (part.reshape(1, width, -1, 128) for part in mixed_qkv.split((2048, 2048, 4096), dim=1))
     states = torch.zeros_like(snapshots)
     live = initial.clone()
     options = dict(
         ssm_states=live, cache_indices=slot, intermediate_states_buffer=states,
-        intermediate_state_indices=slot, cache_steps=3, retrieve_parent_token=None,
-        query_start_loc=torch.tensor([0, 3], dtype=torch.int32, device="cuda"),
+        intermediate_state_indices=slot, cache_steps=width, retrieve_parent_token=None,
+        query_start_loc=torch.tensor([0, width], dtype=torch.int32, device="cuda"),
     )
     native_verify = TritonGDNKernel.target_verify
     native = native_verify(TritonGDNKernel(), A_log, bias, q, k, v, a, b, **options)
@@ -175,12 +177,13 @@ def test_linear_gdn_verify_matches_packed_decode_and_keeps_each_snapshot():
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("shape", [(9216, 2048), (2048, 4096), (640, 2048), (1024, 2048)])
-def test_verify_shared_projections_match_independent_native_gemvs(shape):
+@pytest.mark.parametrize("rows", [3, 4, 5])
+def test_verify_shared_projections_match_independent_native_gemvs(shape, rows):
     if torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("requires Ada")
     rng = torch.Generator(device="cuda").manual_seed(143)
     weight = torch.randn(shape, device="cuda", generator=rng).bfloat16()
-    inputs = torch.randn((3, shape[1]), device="cuda", generator=rng).bfloat16()
+    inputs = torch.randn((rows, shape[1]), device="cuda", generator=rng).bfloat16()
 
     def original(_method, layer, x, bias):
         return torch.nn.functional.linear(x, layer.weight, bias)

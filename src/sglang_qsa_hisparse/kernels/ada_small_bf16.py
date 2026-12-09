@@ -123,10 +123,65 @@ def _decode_order_projection(
         tl.store(out + 2 * N + cols, _sum_decode_lanes(acc2, ROWS, WIDTH))
 
 
-def decode_order_bf16_projection(x, weight, *, width=16, unroll=8):
-    """Share each BF16 weight across three contiguous vectors on SM89."""
+
+@triton.jit
+def _decode_order_wide_projection(
+    X, W, Out, N: tl.constexpr, K: tl.constexpr, M: tl.constexpr, BM: tl.constexpr,
+    ROWS: tl.constexpr, WIDTH: tl.constexpr, UNROLL: tl.constexpr,
+    GDN_LAYOUT: tl.constexpr,
+):
+    cols = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    vectors = tl.arange(0, BM)
+    lane = tl.arange(0, WIDTH)
+    acc = tl.zeros((BM, ROWS, WIDTH), tl.float32)
+    for stripe in tl.range(K // WIDTH, loop_unroll_factor=UNROLL):
+        depth = stripe * WIDTH + lane
+        weights = tl.load(W + cols[:, None] * K + depth[None, :],
+                          eviction_policy="evict_first").to(tl.float32)
+        inputs = tl.load(X + vectors[:, None] * K + depth[None, :],
+                         vectors[:, None] < M, 0, eviction_policy="evict_last").to(tl.float32)
+        acc = tl.fma(weights[None, :, :], inputs[:, None, :], acc)
+
+    values = _sum_decode_lanes(tl.reshape(acc, (BM * ROWS, WIDTH)), BM * ROWS, WIDTH)
+    if GDN_LAYOUT:
+        first_col = tl.program_id(0) * ROWS
+        if first_col < 8192:
+            offsets = cols
+            stride = 8192
+        elif first_col < 12288:
+            offsets = M * 8192 + cols - 8192
+            stride = 4096
+        elif first_col < 12320:
+            offsets = M * 12288 + cols - 12288
+            stride = 32
+        else:
+            offsets = M * 12320 + cols - 12320
+            stride = 32
+    else:
+        offsets = cols
+        stride = N
+    tl.store(Out + vectors[:, None] * stride + offsets[None, :],
+             tl.reshape(values, (BM, ROWS)), vectors[:, None] < M)
+
+
+def _wide_projection(x, weight, output, *, width, unroll, gdn_layout=False):
     n, k = weight.shape
-    out = x.new_empty((3, n))
+    m = x.shape[0]
+    rows = 32 // width
+    _decode_order_wide_projection[(n // rows,)](
+        x, weight, output, n, k, m, triton.next_power_of_2(m),
+        rows, width, unroll, gdn_layout, num_warps=1,
+    )
+
+
+def decode_order_bf16_projection(x, weight, *, width=16, unroll=8):
+    """Share each BF16 weight across the active verify vectors on SM89."""
+    n, k = weight.shape
+    m = x.shape[0]
+    out = x.new_empty((m, n))
+    if m != 3:
+        _wide_projection(x, weight, out, width=width, unroll=unroll)
+        return out
     rows_per_warp = 32 // width
     _decode_order_projection[(n // rows_per_warp,)](
         x, weight, out, n, k, rows_per_warp, width, unroll, num_warps=1,
@@ -135,11 +190,15 @@ def decode_order_bf16_projection(x, weight, *, width=16, unroll=8):
 
 
 def decode_order_gdn_inputs(x, weight):
-    """Write QKV, Z, B and A for three TP1 GDN rows in consumer layout."""
+    """Write QKV, Z, B and A for TP1 GDN in consumer layout."""
     n, k = weight.shape
-    out = x.new_empty(3 * n)
-    _decode_order_projection[(n // 2,)](
-        x, weight, out, n, k, 2, 16, 8, GDN_LAYOUT=True, num_warps=1,
-    )
-    qkv, z, b, a = out.split((3 * 8192, 3 * 4096, 3 * 32, 3 * 32))
-    return qkv.view(3, 8192), z.view(3, 32, 128), b.view(3, 32), a.view(3, 32)
+    m = x.shape[0]
+    out = x.new_empty(m * n)
+    if m == 3:
+        _decode_order_projection[(n // 2,)](
+            x, weight, out, n, k, 2, 16, 8, GDN_LAYOUT=True, num_warps=1,
+        )
+    else:
+        _wide_projection(x, weight, out, width=16, unroll=8, gdn_layout=True)
+    qkv, z, b, a = out.split((m * 8192, m * 4096, m * 32, m * 32))
+    return qkv.view(m, 8192), z.view(m, 32, 128), b.view(m, 32), a.view(m, 32)

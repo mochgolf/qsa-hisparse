@@ -64,19 +64,21 @@ def packed_gdn_verify(
     A_log, dt_bias, q, k, v, a, b, *,
     ssm_states, cache_indices, intermediate_states_buffer, intermediate_state_indices,
 ):
-    """Verify one Qwen4 three-token chain, preserving each commit snapshot."""
+    """Verify one Qwen4 linear chain, preserving each commit snapshot."""
+    steps = q.shape[1]
     if (
         not q.is_cuda
-        or q.shape != (1, 3, 16, 128)
+        or steps not in (3, 4, 5)
+        or q.shape != (1, steps, 16, 128)
         or k.shape != q.shape
-        or v.shape != (1, 3, 32, 128)
+        or v.shape != (1, steps, 32, 128)
         or any(t.dtype != torch.bfloat16 or t.stride()[-2:] != (128, 1) for t in (q, k, v))
-        or any(t.shape != (3, 32) or t.stride(-1) != 1 or t.dtype != q.dtype for t in (a, b))
+        or any(t.shape != (steps, 32) or t.stride(-1) != 1 or t.dtype != q.dtype for t in (a, b))
         or any(t.shape != (32,) or not t.is_contiguous() for t in (A_log, dt_bias))
         or not cache_indices.numel()
         or not intermediate_state_indices.numel()
         or ssm_states.shape[1:] != (32, 128, 128)
-        or intermediate_states_buffer.shape[1:] != (3, 32, 128, 128)
+        or intermediate_states_buffer.shape[1:] != (steps, 32, 128, 128)
         or any(
             t.dtype != torch.float32 or not t.is_contiguous()
             for t in (ssm_states, intermediate_states_buffer)

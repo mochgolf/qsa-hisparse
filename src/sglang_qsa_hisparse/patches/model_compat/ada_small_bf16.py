@@ -125,7 +125,8 @@ def _supports_decode_math(input_ids, forward_batch):
         or get_parallel().pp_size != 1
         or forward_batch.batch_size != 1
         or input_ids is None
-        or input_ids.shape != (3,)
+        or input_ids.ndim != 1
+        or input_ids.numel() not in (3, 4, 5)
         or not input_ids.is_cuda
         or torch.cuda.get_device_capability(input_ids.device) != (8, 9)
     ):
@@ -133,7 +134,7 @@ def _supports_decode_math(input_ids, forward_batch):
     config = get_spec()
     return (
         config.speculative_algorithm == "EAGLE"
-        and config.speculative_num_steps == 2
+        and config.speculative_num_steps + 1 == input_ids.numel()
         and config.speculative_eagle_topk == 1
     )
 
@@ -174,7 +175,7 @@ def _skinny_linear(original, self, layer, x, bias=None):
     if (
         target_verify_uses_decode_math()
         and x.ndim == 2
-        and x.shape[0] == 3
+        and x.shape[0] in (3, 4, 5)
         and x.dtype == layer.weight.dtype == torch.bfloat16
     ):
         plan = _PARITY_PROJECTION_PLANS.get(tuple(layer.weight.shape))
@@ -209,7 +210,9 @@ def _gdn_input_projection(original, self, hidden_states):
     if (
         target_verify_uses_decode_math()
         and self._fused_in_proj_weight is not None
-        and hidden_states.shape == (3, 2048)
+        and hidden_states.ndim == 2
+        and hidden_states.shape[1] == 2048
+        and hidden_states.shape[0] in (3, 4, 5)
         and self._fused_in_proj_weight.shape == (12352, 2048)
         and hidden_states.dtype == self._fused_in_proj_weight.dtype == torch.bfloat16
     ):
@@ -217,7 +220,7 @@ def _gdn_input_projection(original, self, hidden_states):
         if hidden_states.is_contiguous() and weight.is_contiguous():
             out = decode_order_bf16_projection(hidden_states, weight)
         else:
-            out = torch.bmm(hidden_states.unsqueeze(1), weight.T.expand(3, -1, -1)).squeeze(1)
+            out = torch.bmm(hidden_states.unsqueeze(1), weight.T.expand(hidden_states.shape[0], -1, -1)).squeeze(1)
         width = self._fused_in_proj_qkvz_width
         return out[:, :width], out[:, width:]
     if _verify.get() and self._fused_in_proj_weight is not None:
@@ -263,7 +266,9 @@ def _gdn_verify_forward(original, self, hidden_states, forward_batch):
         or self._fused_in_proj_qkvz_width != 12288
         or weight is None
         or weight.shape != (12352, 2048)
-        or hidden_states.shape != (3, 2048)
+        or hidden_states.ndim != 2
+        or hidden_states.shape[1] != 2048
+        or hidden_states.shape[0] not in (3, 4, 5)
         or hidden_states.dtype != torch.bfloat16
         or weight.dtype != hidden_states.dtype
         or weight.device != hidden_states.device
@@ -276,7 +281,7 @@ def _gdn_verify_forward(original, self, hidden_states, forward_batch):
     mixed_qkv, z, b, a = decode_order_gdn_inputs(hidden_states, weight)
     core = self.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
     gated = self.norm(core.reshape(-1, 128), z.reshape(-1, 128))
-    output, _ = self.out_proj(gated.reshape(3, 4096))
+    output, _ = self.out_proj(gated.reshape(hidden_states.shape[0], 4096))
     return output
 
 
@@ -301,7 +306,7 @@ def _gdn_recurrence(
         "intermediate_states_buffer": intermediate_states_buffer,
         "intermediate_state_indices": intermediate_state_indices,
     }
-    if target_verify_uses_decode_math() and cache_steps == 3 and retrieve_parent_token is None:
+    if target_verify_uses_decode_math() and cache_steps in (3, 4, 5) and retrieve_parent_token is None:
         out = packed_gdn_verify(A_log, dt_bias, q, k, v, a, b, **states)
         if out is not None:
             return out
@@ -323,7 +328,7 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
     if (
         target_verify_uses_decode_math()
         and hidden_states.ndim == 2
-        and hidden_states.shape[0] == 3
+        and hidden_states.shape[0] in (3, 4, 5)
         and hidden_states.dtype == torch.bfloat16
     ):
         weight = getattr(lm_head, "weight", None)
@@ -367,7 +372,9 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
 def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
     if (
         target_verify_uses_decode_math()
-        and hidden_states.shape == (3, 2048)
+        and hidden_states.ndim == 2
+        and hidden_states.shape[1] == 2048
+        and hidden_states.shape[0] in (3, 4, 5)
         and hidden_states.dtype == torch.bfloat16
         and not defer_finalize
     ):
@@ -380,7 +387,7 @@ def _target_routed_experts(original, self, hidden_states, *, defer_finalize=Fals
             topk = self.topk(hidden_states, router_logits)
             if (
                 isinstance(topk, StandardTopKOutput)
-                and topk.topk_ids.shape == topk.topk_weights.shape == (3, 8)
+                and topk.topk_ids.shape == topk.topk_weights.shape == (hidden_states.shape[0], 8)
                 and topk.topk_ids.dtype == torch.int32
                 and topk.topk_weights.dtype == torch.float32
                 and topk.topk_ids.is_contiguous()
