@@ -263,6 +263,20 @@
       ],
       "attach": []
     },
+    "D17": {
+      "feature": "model_compat",
+      "patches": [
+        {
+          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape",
+          "hook_type": "around"
+        },
+        {
+          "target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [

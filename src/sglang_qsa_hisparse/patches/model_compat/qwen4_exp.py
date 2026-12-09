@@ -936,9 +936,33 @@ class ForkQwen4ExpForConditionalGeneration:
                 module.finalize_fused_in_proj()
 
         _pack_ada_hc_weights(self)
+        if os.environ.get("SGLANG_QSA_TP1_CERTIFIED_GREEDY_HEAD") == "1":
+            _prepare_ada_certified_head(self)
         if os.environ.get("SGLANG_QSA_SM89_B1_FUSED_ROUTER") == "1":
             _prepare_ada_routers(self)
         return loaded_params
+
+
+def _prepare_ada_certified_head(model):
+    head = model.lm_head
+    weight = getattr(head, "weight", None)
+    if (
+        os.environ.get("SGLANG_QSA_HISPARSE_V3") != "p2-offload"
+        or get_parallel().tp_size != 1
+        or weight is None
+        or weight.shape != (248320, 2048)
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or torch.cuda.get_device_capability(weight.device) != (8, 9)
+    ):
+        return
+    from sglang_qsa_hisparse.kernels.ada_greedy_head import prepare_greedy_head
+
+    prepared = prepare_greedy_head(weight)
+    if prepared is not None:
+        head._qsa_certified_head = prepared
+        head._derived_weight_cache_error = ADA_DERIVED_WEIGHTS
 
 
 patch(

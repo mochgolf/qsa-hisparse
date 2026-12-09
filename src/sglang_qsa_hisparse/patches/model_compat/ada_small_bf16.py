@@ -23,10 +23,76 @@ from sglang_qsa_hisparse.patching import patch
 _decode = ContextVar("qsa_sm89_bf16_small_decode", default=False)
 _verify = ContextVar("qsa_sm89_bf16_small_verify", default=False)
 _verify_parity = ContextVar("qsa_sm89_tp1_verify_parity", default=False)
+_certified_head_capture = ContextVar("qsa_certified_greedy_head_capture", default=False)
+_DECODE_GRAPH_RUNNER = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner"
 
 
 def target_verify_uses_decode_math():
     return _verify_parity.get()
+
+
+def _uses_certified_head_graph(runner):
+    return (
+        os.environ.get("SGLANG_QSA_TP1_CERTIFIED_GREEDY_HEAD") == "1"
+        and runner.capture_forward_mode.is_target_verify()
+        and runner.captured_req_width == 4
+        and not runner.ragged_verify_mode
+        and getattr(
+            getattr(runner.model_runner.model, "lm_head", None), "_qsa_certified_head", None
+        ) is not None
+    )
+
+
+@patch(
+    f"{_DECODE_GRAPH_RUNNER}.capture_one_shape",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D17",
+    reason="Record a certified full-vocabulary argmax path in the single-request target graph.",
+)
+def _capture_certified_head(original, self, size, *args, **kwargs):
+    if size != 1 or not _uses_certified_head_graph(self):
+        return original(self, size, *args, **kwargs)
+    token = _certified_head_capture.set(True)
+    try:
+        return original(self, size, *args, **kwargs)
+    finally:
+        _certified_head_capture.reset(token)
+
+
+@patch(
+    f"{_DECODE_GRAPH_RUNNER}.can_run_graph",
+    "around",
+    feature=MODEL_COMPAT,
+    row="D17",
+    reason="Use the certified graph only when verify consumes the unconstrained greedy argmax.",
+)
+def _certified_head_replay_scope(original, self, forward_batch):
+    if (
+        forward_batch.batch_size == 1
+        and forward_batch.forward_mode.is_target_verify()
+        and _uses_certified_head_graph(self)
+    ):
+        sampling = forward_batch.sampling_info
+        if (
+            sampling is None
+            or not sampling.is_all_greedy
+            or forward_batch.return_logprob
+            or sampling.has_custom_logit_processor
+            or any(grammar is not None for grammar in (sampling.grammars or ()))
+            or sampling.grammar_mask is not None
+            or sampling.logit_bias is not None
+            or sampling.acc_additive_penalties is not None
+            or sampling.acc_scaling_penalties is not None
+            or any(sampling.return_sampling_masks or ())
+            or any(sampling.return_sampling_support_logprobs or ())
+            or (
+                sampling.penalizer_orchestrator is not None
+                and sampling.penalizer_orchestrator.is_required
+            )
+        ):
+            return False
+    return original(self, forward_batch)
 
 
 # One plan per weight shape keeps the FP32 reduction order independent of M.
@@ -364,6 +430,18 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
         ):
             # The native BF16 matmul also lets the logits processor copy its
             # result to the graph's FP32 buffer after scaling and softcap.
+            certified = getattr(lm_head, "_qsa_certified_head", None)
+            if (
+                certified is not None
+                and _certified_head_capture.get()
+                and hidden_states.shape[0] == 4
+                and self.vocab_size == weight.shape[0]
+                and not self.final_logit_softcapping
+                and self.logit_scale in (None, 1.0)
+            ):
+                from sglang_qsa_hisparse.kernels.ada_greedy_head import project_greedy_head
+
+                return project_greedy_head(hidden_states, weight, *certified)
             return decode_order_bf16_projection(hidden_states, weight)
         if out is None:
             return torch.cat([

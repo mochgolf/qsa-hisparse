@@ -37,6 +37,12 @@ OVERRIDES = {
             {"target": "sglang.kernels.ops.memory.small_copy.try_small_copy", "hook_type": "around"},
         ],
     },
+    "D17": {
+        "patches": [
+            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape", "hook_type": "around"},
+            {"target": "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph", "hook_type": "around"},
+        ],
+    },
     "E08": {
         "patches": [
             {"target": "sglang.srt.models.qwen4_exp.Qwen4ExpForConditionalGeneration.load_weights", "hook_type": "replace"},

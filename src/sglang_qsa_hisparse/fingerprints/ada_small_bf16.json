@@ -62,6 +62,24 @@
     "qualname": "get_attn_backend",
     "sha256": "e44b17470caf05bff3d2c8dfaebfa9f5407ca6be10626ad9f68c43a788dec66b"
   },
+  "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph": {
+    "def_line": 884,
+    "file": "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "first_line": 884,
+    "kind": "function",
+    "module_sha256": "f36e81854a06f6a8e0a466e7538367997fb730cdd62b55fdb7df3152f00c0c1b",
+    "qualname": "DecodeCudaGraphRunner.can_run_graph",
+    "sha256": "ff4022d4f0a9d66734087e14d01648a8e43562102257c64d50a365351f054ef7"
+  },
+  "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape": {
+    "def_line": 1318,
+    "file": "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+    "first_line": 1318,
+    "kind": "function",
+    "module_sha256": "f36e81854a06f6a8e0a466e7538367997fb730cdd62b55fdb7df3152f00c0c1b",
+    "qualname": "DecodeCudaGraphRunner.capture_one_shape",
+    "sha256": "40cc0fdbd17f68fd3e29317d60ab7b75a9d2ed70bd816244be6eaac1799eb959"
+  },
   "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward": {
     "def_line": 1000,
     "file": "sglang/srt/models/qwen3_5.py",
