@@ -689,10 +689,15 @@ class PackedVerifyCache:
             num_warps=4,
         )
 
+        compact_columns = _COMPACT_COLUMNS
         compact_word_tile = min(_WORD_TILE, triton.next_power_of_2(self.row_words))
+        if self.pages is not None and self.verify_width == 4 and self.row_words == 64:
+            # SM89 four-row DIRECT: use two word tiles per 512-byte row.
+            # Only tile zero updates the position table and error counts.
+            compact_columns, compact_word_tile = 8, 32
         _compact_verify_kernel[(
             rows,
-            triton.cdiv(_TOPK_COLUMNS, _COMPACT_COLUMNS),
+            triton.cdiv(_TOPK_COLUMNS, compact_columns),
             triton.cdiv(self.row_words, compact_word_tile),
         )](
             raw_indices,
@@ -718,7 +723,7 @@ class PackedVerifyCache:
             self.row_words,
             self.item_words,
             compact_uint8.shape[1],
-            _COMPACT_COLUMNS,
+            compact_columns,
             compact_word_tile,
             num_warps=4,
         )
