@@ -38,6 +38,7 @@ class DirectVerifyPages:
         self._chunk = align_up(8 << 20, granule)
         self._minimum = [granule] + [0] * (leases - 1)
         self._mapped = self._minimum.copy()
+        self._keep_limit = 0
         self._extents = [[] for _ in range(leases)]
         self._va = VmmReservation(layers * self._stride, self._prop, device.index)
         try:
@@ -54,6 +55,27 @@ class DirectVerifyPages:
     @property
     def mapped_bytes(self):
         return self._layers * sum(self._mapped)
+
+    def set_keep_limit(self, tokens: int) -> None:
+        if tokens < 0 or tokens > 4 * (self._span // self._item_bytes):
+            raise ValueError("DIRECT retained prefix exceeds a lease")
+        self._keep_limit = (tokens // 4) * self._item_bytes
+
+    def prepare(self, slot: int, committed: int) -> None:
+        # Called once at handoff, after reset() has invalidated the old tags.
+        # A shorter request must not inherit another request's high-water mark.
+        if slot == 0 and self._mapped[0] > self._minimum[0]:
+            required = (committed // 4) * self._item_bytes
+            if required <= self._minimum[0] or align_up(required, self._chunk) < self._mapped[0]:
+                self.release(0)
+        self.ensure(slot, committed)
+
+    def retire(self, slot: int) -> None:
+        # The allocator returns the lowest available slot first. Retain at
+        # most one backing, never the previous lease's logical cache entries.
+        if slot == 0 and self._mapped[0] <= self._keep_limit:
+            return
+        self.release(slot)
 
     def ensure(self, slot: int, committed: int) -> None:
         # The last 0..3 tokens live in the ring. Proposals have separate rows.

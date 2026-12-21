@@ -508,6 +508,10 @@ class QSAHiSparseRuntime:
                     and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_FIFO") == "1"
                 ),
             )
+            if self.verify_cache.pages is not None:
+                self.verify_cache.pages.set_keep_limit(
+                    int(os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_KEEP_TOKENS", "0"))
+                )
             self.verify_commit = PackedVerifyCommit(
                 self.full,
                 self.host_slabs,
@@ -1917,7 +1921,7 @@ class QSAHiSparseRuntime:
         # Establish the prompt prefix while the handoff's last writes finish.
         # Verification still grows the prefix when new C4 records are committed.
         if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
-            self.verify_cache.pages.ensure(lease.slot, prompt_len)
+            self.verify_cache.pages.prepare(lease.slot, prompt_len)
         done.synchronize()
         state.handoff_event = done
         self.slots.finish_handoff(lease, done)
@@ -2223,7 +2227,7 @@ class QSAHiSparseRuntime:
             self.slots.logical_flushed(lease, allocator)
         state = self.requests[lease.req_pool_idx]
         if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
-            self.verify_cache.pages.release(lease.slot)
+            self.verify_cache.pages.retire(lease.slot)
         state.states.clear()
         state.host = None
         self.batch_requests = [s for s in self.batch_requests if s.lease != lease]

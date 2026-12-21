@@ -87,6 +87,39 @@ def test_direct_graph_reuse_and_growth(monkeypatch):
         pages.release(0)
         pages.release(1)
         assert pages.mapped_bytes == anchor
+
+        # Only the primary lease may retain physical pages. Reusing them
+        # must miss on new host data even when the C4 indices are identical.
+        pages.set_keep_limit(8192)
+        for slot in (0, 1):
+            cache.reset(slot)
+            pages.prepare(slot, 8192)
+        check(2047, [1, 1])
+        torch.cuda.synchronize()
+        for slot in (0, 1):
+            pages.retire(slot)
+        assert pages.mapped_bytes == 16 << 20
+        host[0].bitwise_not_()
+        cache.reset(0)
+        with monkeypatch.context() as m:
+            def reject_map(*args):
+                pytest.fail("same-size primary lease remapped")
+            m.setattr(pages, "_map", reject_map)
+            pages.prepare(0, 8192)
+        cache.reset(1)
+        pages.prepare(1, 8192)
+        check(2047, [1, 1])
+        torch.cuda.synchronize()
+        for slot in (0, 1):
+            pages.retire(slot)
+        cache.reset(0)
+        pages.prepare(0, 4)
+        assert pages.mapped_bytes == anchor
+        pages.ensure(0, 8196)
+        pages.retire(0)
+        assert pages.mapped_bytes == anchor
+        with pytest.raises(ValueError, match="retained prefix"):
+            pages.set_keep_limit(16385)
     finally:
         torch.cuda.synchronize()
         pages.close()
