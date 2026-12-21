@@ -1,4 +1,4 @@
-"""Single-request MTP draft extend, including changing CUDA graph inputs."""
+"""MTP draft extend and sparse selection reuse with changing graph inputs."""
 
 from types import SimpleNamespace
 
@@ -138,6 +138,50 @@ def test_select_decode_scores_the_matching_logical_row(extension, monkeypatch):
         topk = _run(extension, forward)
         assert topk.shape == (4, 1)
         assert torch.equal(topk.index_select(0, index)[:, 0], rows[index])
+
+
+@pytest.mark.gpu
+def test_draft_tail_survives_holes_and_scratch_reuse():
+    # A fixed-width seed is followed by the positions added by the draft.
+    # Vary the row lengths, including an empty (padded) request on replay.
+    n, width = 4, 2054
+    with torch.device("cuda"):
+        indices = torch.full((n, width), -1, dtype=torch.int32)
+        indices[:, :4] = torch.tensor([3, 1, -1, 5], dtype=torch.int32)
+        indices[:, -3:] = torch.tensor([6, 7, 8], dtype=torch.int32)
+        lengths = torch.tensor([7, 8, 9, 4], dtype=torch.int32)
+        counts = torch.empty_like(lengths)
+        cu = torch.empty(n + 1, dtype=torch.int32)
+        table = torch.arange(n * 10, dtype=torch.int32).view(n, -1)
+        req = torch.tensor([1, 3, 2, 0], dtype=torch.int32)
+        k = torch.arange(n * 10, dtype=torch.bfloat16)[:, None, None].expand(-1, 2, 64).contiguous()
+        v = -k
+        out = torch.empty((2, n * width, 2, 64), dtype=k.dtype)
+
+    def gather():
+        packed = qsa.pack_mtp_indices(indices, lengths)
+        qsa.qwen_sparse_fa2_cu_seqlens_triton(lengths, packed, counts, cu, n, width)
+        qsa.qwen_sparse_kv_extraction_compact_triton(
+            k, v, table, req, packed, lengths, cu, out[0], out[1], n, width,
+        )
+
+    gather()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gather()
+    for lens in ([7, 8, 9, 4], [0, 9, 7, 8]):
+        lengths.copy_(torch.tensor(lens, dtype=lengths.dtype))
+        before = indices.clone()
+        out.fill_(float("nan"))
+        graph.replay()
+        valid = (before >= 0) & (before < lengths[:, None])
+        slots = table[req[:, None].expand_as(before)[valid].long(), before[valid].long()]
+        assert torch.equal(indices, before)
+        assert torch.equal(counts, valid.sum(1))
+        assert torch.equal(cu[1:], counts.cumsum(0))
+        assert torch.equal(out[0, : slots.numel()], k[slots])
+        assert torch.equal(out[1, : slots.numel()], v[slots])
+        indices[:, -3:] = indices[:, -3:].roll(1, 1)
 
 
 @pytest.mark.gpu

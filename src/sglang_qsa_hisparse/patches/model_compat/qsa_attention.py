@@ -75,6 +75,7 @@ from sglang_qsa_hisparse.kernels.qsa_decode_topk import stable_decode_topk_512
 from sglang_qsa_hisparse.kernels.qsa_prefill_topk import stable_prefill_topk_512
 from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     is_fp8_kv_dtype,
+    pack_mtp_indices,
     qsa_sparse_attention,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton,
@@ -1130,6 +1131,14 @@ def _forward_paged_attention(
         return output.reshape(batch, -1)
 
     with operations_nvtx_range("qsa.fa2_metadata_scratch"):
+        if (
+            getattr(self, "_mtp_shared_sparse_indices", None) is not None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            # Shared MTP appends new positions after fixed-width padding.
+            # Pack before both counting and extraction so every row read by
+            # FA2 is written this step, including the live draft tail.
+            topk_indices = pack_mtp_indices(topk_indices, sequence_lens)
         if metadata.is_cuda_graph:
             valid_counts = metadata.fa2_valid_counts
             cu_seqlens_k = metadata.fa2_cu_seqlens_k

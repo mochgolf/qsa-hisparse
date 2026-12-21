@@ -478,6 +478,35 @@ def sparse_gqa_packed_decode_triton(
 
 
 @triton.jit
+def _pack_mtp_indices(indices, lengths, packed, width: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    src = tl.load(indices + row * width + cols, mask=cols < width, other=-1)
+    valid = (src >= 0) & (src < tl.load(lengths + row))
+    keep = valid.to(tl.int32)
+    rank = tl.cumsum(keep, axis=0)
+    # Each lane owns a unique destination, including the padding lanes.
+    dst = tl.where(valid, rank - 1, tl.sum(keep, axis=0) + cols - rank)
+    tl.store(packed + row * width + dst, tl.where(valid, src, -1), mask=cols < width)
+
+
+def pack_mtp_indices(indices: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """Pack a frozen QSA selection and its appended draft tail in logical order.
+
+    FA2 extraction reads the first valid_count columns. The frozen selection
+    can have padding before the live tail, even for a full-length prompt.
+    Leave the shared selection unchanged across steps and graph replays.
+    """
+    rows, width = indices.shape
+    packed = torch.empty_like(indices, memory_format=torch.contiguous_format)
+    _pack_mtp_indices[(rows,)](
+        indices.contiguous(), lengths.contiguous(), packed, width,
+        triton.next_power_of_2(width), num_warps=8,
+    )
+    return packed
+
+
+@triton.jit
 def _compact_kv(
     k,
     v,

@@ -140,14 +140,15 @@ def fused_marlin_moe(
         and w1_scale.dtype == w2_scale.dtype == torch.bfloat16
         and num_bits == 4
         and w1.shape[0] == 256
-        and hidden_states.shape[0] > 32
+        and (hidden_states.shape[0] > 32 or topk_ids.numel() > 64)
     ):
         from sglang_qsa_hisparse.kernels.marlin_prefill_align import (
             moe_align_prefill_routes,
         )
 
-        # Keep the fast split-K GEMM. Fix the route order that determines its
-        # split-K grouping for large prefill batches.
+        # The pinned native small-numel sort stops at 64 pairs. Three or
+        # four requests verifying four rows each already have 96/128 pairs.
+        # Atomic placement above that cutoff changes split-K grouping.
         moe_align_block_size = moe_align_prefill_routes
 
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
