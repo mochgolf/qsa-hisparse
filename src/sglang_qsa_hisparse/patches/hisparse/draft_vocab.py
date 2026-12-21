@@ -122,7 +122,9 @@ def _compact_draft_head(_result, worker):
     if (
         os.environ.get("SGLANG_QSA_TP1_MTP_EXTEND_LAST") == "1"
         and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and os.environ.get("SGLANG_QSA_TP1_ORDERED_ATTENTION") == "1"
         and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 1
+        and (model.hidden_size, model.hc_count) == (2048, 4)
         and config.speculative_eagle_topk == 1
         and config.speculative_num_steps == 3
         and torch.cuda.get_device_capability(weight.device) == (8, 9)

@@ -23,6 +23,7 @@ from sglang_qsa_hisparse.patching import patch
 _decode = ContextVar("qsa_sm89_bf16_small_decode", default=False)
 _verify = ContextVar("qsa_sm89_bf16_small_verify", default=False)
 _verify_parity = ContextVar("qsa_sm89_tp1_verify_parity", default=False)
+_extend_row = ContextVar("qsa_mtp_extend_row", default=None)
 _certified_head_capture = ContextVar("qsa_certified_greedy_head_capture", default=False)
 _DECODE_GRAPH_RUNNER = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner"
 _CERTIFIED_HEAD_VARIANT = "qsa-certified-greedy"
@@ -30,6 +31,11 @@ _CERTIFIED_HEAD_VARIANT = "qsa-certified-greedy"
 
 def target_verify_uses_decode_math():
     return _verify_parity.get()
+
+
+def draft_extend_row():
+    """The live CUDA graph index, shared by QSA and the single-layer draft MoE."""
+    return _extend_row.get()
 
 
 def _uses_certified_head_graph(runner):
@@ -140,9 +146,6 @@ _PARITY_PROJECTION_PLANS = {
 }
 
 
-_extend_row = ContextVar("qsa_mtp_extend_row", default=None)
-
-
 def _draft_extend_index(model, input_ids, batch):
     if (
         not getattr(model, "_qsa_extend_last", False)
@@ -160,7 +163,7 @@ def _draft_extend_index(model, input_ids, batch):
     info = batch.spec_info
     index = getattr(info, "select_index", None)
     if (
-        index is None
+        not isinstance(index, torch.Tensor)
         or index.shape != (1,)
         or index.dtype != torch.int64
         or index.device != input_ids.device
@@ -177,7 +180,7 @@ def _draft_extend_index(model, input_ids, batch):
     "around",
     feature=MODEL_COMPAT,
     row="D04",
-    reason="Keep the target verifier arithmetic and Qwen4 prefill outside the SM89 draft projection path.",
+    reason="Scope SM89 draft projections and TP1 row selection to Qwen4 MTP.",
 )
 def _small_projection_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
     mode = forward_batch.forward_mode
@@ -510,7 +513,7 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
         "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin",
         "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch",
     ),
-    reason="Keep native single-row Marlin partitions while sharing projection and verify launches across rows.",
+    reason="Preserve target Marlin partitions and route only the selected MTP extension row.",
 )
 def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
     index = _extend_row.get()
@@ -531,7 +534,7 @@ def _target_routed_experts(original, self, hidden_states, *, defer_finalize=Fals
             selected = StandardTopKOutput(
                 topk.topk_weights.index_select(0, index),
                 topk.topk_ids.index_select(0, index),
-                logits.index_select(0, index),
+                None if topk.router_logits is None else topk.router_logits.index_select(0, index),
             )
             routed = self.experts(hidden_states.index_select(0, index), selected)
             # The shared expert gate adds in-place and requires distinct rows.

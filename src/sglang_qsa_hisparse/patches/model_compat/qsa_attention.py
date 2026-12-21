@@ -83,7 +83,7 @@ from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
 )
 from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
 from sglang_qsa_hisparse.patches.model_compat.ada_small_bf16 import (
-    _extend_row,
+    draft_extend_row,
     target_verify_uses_decode_math,
 )
 from sglang_qsa_hisparse.patching import attach_value, patch
@@ -1007,32 +1007,13 @@ def _forward_paged_attention(
         )
         return output.reshape(q.shape[0], -1)
 
+    topk_indices = topk_indices.to(torch.int32).contiguous()
     req_table = self.req_to_token_pool.req_to_token
     row_req_indices = (
         metadata.row_req_pool_indices
         if metadata.row_req_pool_indices is not None
         else forward_batch.req_pool_indices
     )
-    # The draft backend already stored every K/V row. Only one query is
-    # consumed. Do not narrow or replace the graph's shared metadata buffers.
-    index = _extend_row.get()
-    sequence_lens = metadata.sequence_lengths
-    if (
-        index is not None
-        and self.qsa_hisparse is None
-        and metadata.is_cuda_graph
-        and forward_batch.forward_mode.is_draft_extend_v2()
-        and q.shape == (4, 16, 256)
-        and topk_indices.shape == (4, 2051)
-        and row_req_indices.shape == sequence_lens.shape == (4,)
-    ):
-        q = q.index_select(0, index)
-        topk_indices = topk_indices.index_select(0, index)
-        sequence_lens = sequence_lens.index_select(0, index)
-        row_req_indices = row_req_indices.index_select(0, index)
-    else:
-        index = None
-    topk_indices = topk_indices.to(torch.int32).contiguous()
     if self.qsa_hisparse is not None and self.qsa_hisparse.offloaded:
         graph_args = (
             {"graph": True}
@@ -1059,6 +1040,25 @@ def _forward_paged_attention(
             trtllm_decode,
         )
 
+    # The draft backend already stored every K/V row. Only one query is
+    # consumed. Do not narrow or replace the graph's shared metadata buffers.
+    index = draft_extend_row()
+    sequence_lens = metadata.sequence_lengths
+    if (
+        index is not None
+        and self.qsa_hisparse is None
+        and metadata.is_cuda_graph
+        and forward_batch.forward_mode.is_draft_extend_v2()
+        and q.shape == (4, 16, 256)
+        and topk_indices.shape == (4, 2051)
+        and row_req_indices.shape == sequence_lens.shape == (4,)
+    ):
+        q = q.index_select(0, index)
+        topk_indices = topk_indices.index_select(0, index)
+        sequence_lens = sequence_lens.index_select(0, index)
+        row_req_indices = row_req_indices.index_select(0, index)
+    else:
+        index = None
     batch, topk = topk_indices.shape
     verify_graph = (
         getattr(self.qsa_hisparse, "verify_graph_enabled", False)
@@ -1447,7 +1447,7 @@ def select_decode_tokens(
     # QSAIndexer has updated the entire pending ring and compressed keys.
     # Score just the accepted row. Both the native MTP seed capture and the
     # paged attention read this row by its original window index.
-    index = _extend_row.get()
+    index = draft_extend_row()
     if index is not None and q.shape[0] == 4 and not defer_expansion:
         q = q.index_select(0, index)
         compressed_page_table = compressed_page_table.index_select(0, index)
