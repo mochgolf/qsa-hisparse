@@ -32,6 +32,7 @@ from sglang_qsa_hisparse.patching import patch
 _HC_MIX = "sglang.kernels.ops.gemm.hc_mix"
 _GATED_RESIDUAL = "sglang.srt.layers.hyperconnection.GatedResidual"
 _ordered_decode_mix = ContextVar("qsa_ordered_decode_mix", default=None)
+_extend_selection = ContextVar("qsa_extend_selection", default=None)
 
 
 class ForkGatedResidual:
@@ -190,6 +191,27 @@ def _fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs, **kwargs):
     return original(hyper_input_normed, w_down, w_up, hc, hs, **kwargs)
 
 
+def _draft_extend_selection(model, input_ids, batch):
+    if (
+        not getattr(model, "_qsa_extend_last", False)
+        or batch.batch_size != 1
+        or input_ids.shape != (4,)
+        or model.start_layer != 0
+        or model.end_layer != 1
+        or model.has_ple
+    ):
+        return None
+    index = getattr(batch.spec_info, "select_index", None)
+    if (
+        index is None
+        or index.shape != (1,)
+        or index.dtype != torch.int64
+        or index.device != input_ids.device
+    ):
+        return None
+    return model.layers[0].attn_hyper_connection, index
+
+
 @patch(
     "sglang.srt.models.qwen4_exp.Qwen4ExpModel.forward",
     "around",
@@ -222,7 +244,21 @@ def _decode_hc_mix_scope(original, self, input_ids, positions, forward_batch, *a
     )
     token = _ordered_decode_mix.set((16 if tiled_up else 32, packed_down))
     try:
-        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+        selection = (
+            _draft_extend_selection(self, input_ids, forward_batch)
+            if mode.is_draft_extend_v2() else None
+        )
+        if selection is None:
+            return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+        handle = _extend_selection.set(selection)
+        try:
+            hidden, streams = original(self, input_ids, positions, forward_batch, *args, **kwargs)
+        finally:
+            _extend_selection.reset(handle)
+        # Both native MTP consumers gather the same row. Preserve their token
+        # axis with read-only views, without changing the graph's select_index.
+        rows = input_ids.shape[0]
+        return hidden.expand(rows, -1), streams.expand(rows, -1)
     finally:
         _ordered_decode_mix.reset(token)
 
@@ -284,6 +320,16 @@ def _gated_residual_mix(original, self, hyper_input, normalized_input=None, *, s
     reason="Fuse Ada B1 HC residual combination and the next grouped RMSNorm.",
 )
 def _gated_residual_combine_and_normalize(original, self, block_output, residuals, next_norm):
+    selection = _extend_selection.get()
+    if selection is not None and self is selection[0]:
+        # Attention and the indexer have finished writing all four KV rows.
+        # Gather the same row from the contribution and both HC streams before
+        # the FFN read. The GPU index changes on every CUDA graph replay.
+        residual, normed, partials = residuals
+        if partials is None and block_output.shape == (4, 2048) and residual.shape == normed.shape == (4, 8192):
+            index = selection[1]
+            block_output = block_output.index_select(0, index)
+            residuals = (residual.index_select(0, index), normed.index_select(0, index), None)
     if (
         os.environ.get("SGLANG_QSA_SM89_B1_HC_COMBINE") == "1"
         and scope.target_model_active()
