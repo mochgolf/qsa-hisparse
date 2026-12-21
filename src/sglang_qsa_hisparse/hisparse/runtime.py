@@ -499,6 +499,10 @@ class QSAHiSparseRuntime:
                 verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
                 hot_blocks=int(hot_blocks) if hot_blocks is not None else None,
+                demand_map=(
+                    self.geometry.tp_size == 1
+                    and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_VMM") == "1"
+                ),
                 fifo=(
                     self.geometry.tp_size == 1
                     and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_FIFO") == "1"
@@ -1656,6 +1660,10 @@ class QSAHiSparseRuntime:
         # QSA index-K still uses logical out_cache_loc. Only target K/V
         # writes are redirected to the physical proposal rows.
         if graph:
+            pages = self.verify_cache.pages
+            if pages is not None:
+                for state in self.batch_requests:
+                    pages.ensure(state.lease.slot, state.seq_len)
             count = len(self.batch_requests)
             self.raw_write_locs = self.graph_verify_locs[: count * width]
             self.raw_write_locs.copy_(
@@ -2210,6 +2218,8 @@ class QSAHiSparseRuntime:
         if self.slots.phases[lease.req_pool_idx] == "drained":
             self.slots.logical_flushed(lease, allocator)
         state = self.requests[lease.req_pool_idx]
+        if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
+            self.verify_cache.pages.release(lease.slot)
         state.states.clear()
         state.host = None
         self.batch_requests = [s for s in self.batch_requests if s.lease != lease]

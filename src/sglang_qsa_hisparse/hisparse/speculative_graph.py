@@ -432,6 +432,7 @@ class PackedVerifyCache:
         refetch_stats: bool = False,
         hot_blocks: int | None = None,
         fifo: bool = False,
+        demand_map: bool = False,
     ):
         if (
             host_slabs.device.type != "cpu"
@@ -472,11 +473,17 @@ class PackedVerifyCache:
         dev = self.device
         i32 = dict(dtype=torch.int32, device=dev)
 
-        self.hot = torch.empty(
-            (self.num_layers, self.num_leases, self.hot_blocks, self.item_bytes),
-            dtype=torch.uint8,
-            device=dev,
-        )
+        self.pages = None
+        shape = self.num_layers, self.num_leases, self.hot_blocks, self.item_bytes
+        if demand_map:
+            if not (dev.type == "cuda" and fifo and self.hot_blocks >= self.num_blocks):
+                raise ValueError("on-demand verify backing requires CUDA DIRECT addressing")
+            from .verify_pages import DirectVerifyPages
+
+            self.pages = DirectVerifyPages(*shape, dev)
+            self.hot = self.pages.tensor
+        else:
+            self.hot = torch.empty(shape, dtype=torch.uint8, device=dev)
         self.blk_slot = torch.full(
             (self.num_layers, self.num_leases, self.num_blocks), -1, **i32
         )
