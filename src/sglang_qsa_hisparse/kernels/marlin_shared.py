@@ -9,12 +9,11 @@ from sglang.kernels.jit.utils import KERNEL_PATH, cache_once, load_jit
 @cache_once
 def shared_module():
     return load_jit(
-        "qsa_ada_marlin_shared_routes",
+        "qsa_ada_marlin_shared_down",
         cuda_files=[str(Path(__file__).parent / "csrc" / "marlin_shared.cuh")],
         cuda_wrappers=[
             ("align", "QsaSharedMarlin::align"),
-            ("gate_up", "QsaSharedMarlin::run<false>"),
-            ("down", "QsaSharedMarlin::run<true>"),
+            ("down", "QsaSharedMarlin::run"),
         ],
         extra_include_paths=[str(KERNEL_PATH / "csrc" / "gemm" / "marlin")],
     )
@@ -30,6 +29,15 @@ def shared_route_plan(ids):
     return sorted_ids, experts, counts
 
 
+def gate_up(x, weight, scale, out, scratch, locks, sorted_ids, experts, counts, weights):
+    from sglang_qsa_hisparse.kernels.marlin_verify import _module
+
+    _module().gate_up(
+        x, weight, scale, out, scratch.flatten()[:4 * 16 * 128 * 128].view(4, -1),
+        locks, sorted_ids[0, :256].view(4, 64), experts[0, :32].view(4, 8), counts[0], weights,
+    )
+
+
 def shared_marlin_rows(hidden, w13, w2, scales13, scales2, ids, weights, output):
     from sgl_kernel import moe_sum_reduce
     from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -42,7 +50,7 @@ def shared_marlin_rows(hidden, w13, w2, scales13, scales2, ids, weights, output)
     activation = hidden.new_empty((32, 512))
     routed = hidden.new_empty((32, 2048))
     module = shared_module()
-    module.gate_up(hidden, w13, scales13, fused, *state)
+    gate_up(hidden, w13, scales13, fused, *state)
     silu_and_mul(fused, activation)
     module.down(activation, w2, scales2, routed, *state)
     if output is None:
