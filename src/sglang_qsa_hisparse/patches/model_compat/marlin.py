@@ -248,8 +248,20 @@ def fused_marlin_moe(
         device=hidden_states.device,
         dtype=hidden_states.dtype,
     )
-    # Marlin skips masked expert rows, so their shared cache must start at zero.
-    intermediate_cache13 = torch.zeros(
+    sparse_clear = (
+        os.environ.get("SGLANG_QSA_TP1_PREFILL_MOE_CLEAR") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and not deterministic
+        and expert_map is None
+        and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+        and (M, K, N, gemm1_n, E, topk, num_bits) == (4096, 2048, 512, 1024, 256, 8, 4)
+        and w1_scale.shape == (256, 16, 1024) and w2_scale.shape == (256, 4, 2048)
+        and topk_ids.is_contiguous() and topk_ids.dtype == torch.int32
+        and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+    )
+    # The two GEMMs share storage but have different row widths. Initialize
+    # masked rows in each view immediately before its producer runs.
+    intermediate_cache13 = (torch.empty if sparse_clear else torch.zeros)(
         (M * topk_ids.shape[1] * max(gemm1_n, K),),
         device=hidden_states.device,
         dtype=hidden_states.dtype,
@@ -258,6 +270,10 @@ def fused_marlin_moe(
     intermediate_cache1 = intermediate_cache1.view(-1, gemm1_n)
     intermediate_cache3 = intermediate_cache13[: M * topk_ids.shape[1] * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
+    if sparse_clear:
+        from sglang_qsa_hisparse.kernels.marlin_prefill_align import clear_skipped_routes
+
+        clear_skipped_routes(topk_ids, intermediate_cache1)
 
     use_atomic_add = (
         not deterministic
@@ -331,6 +347,8 @@ def fused_marlin_moe(
 
     if expert_map is not None:
         intermediate_cache3.zero_()
+    elif sparse_clear:
+        clear_skipped_routes(topk_ids, intermediate_cache3)
 
     intermediate_cache3 = moe_wna16_marlin_gemm(
         intermediate_cache2,
