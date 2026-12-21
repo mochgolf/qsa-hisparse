@@ -522,6 +522,7 @@ These plugin-only rows have no reference hunk in Appendix A.
 | D15 | Qwen4 TP1 MTP | When the next draft fits the existing KV reservation, update the decode counter and host allocation bookkeeping directly. Page-boundary reservations use the native allocator. | hisparse | `sglang.srt.speculative.eagle_utils.eagle_prepare_for_decode` | around | D14, native page-aligned sizing | W4 | plugin-only |
 | D16 | Qwen4 TP1 MTP | With `SGLANG_QSA_TP1_DRAFT_INPUT_COPY=1`, cache the native small-field copy descriptor for the unpadded single-request draft graph. Check destination addresses and layouts before reuse. | hisparse | `EAGLEDraftCudaGraphRunner.execute`, `sglang.kernels.ops.memory.small_copy.try_small_copy` | around | native draft input staging and small-field copy | W4 | plugin-only |
 | D17 | Qwen4 TP1 MTP | Optionally record a certified full-vocabulary greedy graph alongside the full-logits graph for four-row target verification. | model_compat | `DecodeCudaGraphRunner.capture_one_shape`, `DecodeCudaGraphRunner._resolve_lora_variant` | around | D08, D11, native decode graph dispatch | W4 | plugin-only |
+| D18 | Qwen4 TP1 MTP | Optionally carry the accepted FP32 GDN snapshot into the next verified single-request chain. Flush the native scatter on other paths and before release. | hisparse | `sglang.kernels.ops.mamba.mamba_state_scatter_triton.fused_mamba_state_scatter_with_mask` | around | D14, D17, G03, synchronous P2 without prefix caching | W4 | plugin-only |
 
 ## Appendix A. Hunk → row map (every hunk exactly once)
 

@@ -39,6 +39,9 @@ class _HostVerifyOutput:
 class _VerifyScope:
     batch: object
     host_output: _HostVerifyOutput | None = None
+    reused_lease: object = None
+    gdn: object = None
+    lease: object = None
 
 
 @dataclass(slots=True)
@@ -61,7 +64,7 @@ def _queue_next_draft(worker, batch, result, lease):
         or worker.topk != 1
         or draft.cuda_graph_runner is None
         or draft.megakernel is not None
-        or not getattr(draft.draft_runner.model.model, "_qsa_extend_last", False)
+        or not getattr(getattr(draft.draft_runner.model, "model", None), "_qsa_extend_last", False)
         or result.next_draft_input is None
         or not batch.sampling_info.is_all_greedy
         or batch.sampling_info.penalizer_orchestrator.is_required
@@ -118,6 +121,53 @@ def _take_queued_draft(pending, batch, adapter):
     return True
 
 
+def prepare_gdn_replay(cursor, adapter, runner, forward_batch):
+    """Select a prior snapshot only on the actual target producer stream."""
+    from sglang_qsa_hisparse.patches.model_compat.ada_small_bf16 import (
+        _CERTIFIED_HEAD_VARIANT,
+    )
+
+    scope = _SCOPE.get()
+    if (
+        scope is None
+        or forward_batch.batch_size != 1
+        or runner._resolve_lora_variant(forward_batch) != _CERTIFIED_HEAD_VARIANT
+        or runner._resolve_attention_variant(forward_batch, 1) is not None
+        or scope.batch.mamba_track_indices is not None
+        or os.environ.get("SGLANG_QSA_TP1_EARLY_DRAFT") != "1"
+    ):
+        cursor.prepare(None)
+        return
+    scope.lease = adapter.batch_requests[0].lease
+    scope.gdn = cursor
+    cursor.prepare(scope.lease if scope.reused_lease is scope.lease else None)
+
+
+@patch(
+    "sglang.kernels.ops.mamba.mamba_state_scatter_triton.fused_mamba_state_scatter_with_mask",
+    "around",
+    feature=HISPARSE,
+    row="D18",
+    depends=(
+        "sglang.kernels.ops.mamba.mamba_state_scatter_triton.scatter_mamba_states_after_mtp_verify",
+        "sglang.srt.layers.attention.hybrid_linear_attn_backend.HybridLinearAttnBackend.update_mamba_state_after_mtp_verify",
+    ),
+    reason="Carry the accepted FP32 GDN snapshot to the next single-request verify.",
+)
+def _defer_gdn_scatter(original, dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None):
+    scope = _SCOPE.get()
+    if (
+        scope is not None and scope.gdn is not None
+        and src_indices_raw is None
+        and dst_indices_raw.shape == step_indices_raw.shape == (1,)
+        and scope.gdn.covers(dst, src)
+    ):
+        return scope.gdn.defer(
+            scope.lease, original, dst, src, dst_indices_raw, step_indices_raw
+        )
+    return original(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
+
+
 @patch(
     f"{_SCHEDULER}._forward_isolation",
     "around",
@@ -131,6 +181,7 @@ def _early_verify_scope(original, self, batch, *, overlap):
     coordinator = self.hisparse_coordinator
     # A prefill, batch change or any intervening forward invalidates the tree.
     pending = self.__dict__.pop("_qsa_queued_draft", None)
+    cursor = getattr(getattr(coordinator, "adapter", None), "gdn_handoff", None)
     if (
         os.environ.get("SGLANG_QSA_TP1_EARLY_VERIFY_OUTPUT") != "1"
         or overlap
@@ -144,6 +195,8 @@ def _early_verify_scope(original, self, batch, *, overlap):
         or not coordinator.adapter.finish_verify_at_scheduler
         or coordinator.adapter.verify_width not in (3, 4, 5)
     ):
+        if cursor is not None:
+            cursor.flush()
         with original(self, batch, overlap=overlap):
             yield
         return
@@ -152,14 +205,18 @@ def _early_verify_scope(original, self, batch, *, overlap):
     token = _SCOPE.set(scope)
     try:
         with original(self, batch, overlap=overlap):
-            if pending is not None:
-                _take_queued_draft(pending, batch, coordinator.adapter)
+            if pending is not None and _take_queued_draft(pending, batch, coordinator.adapter):
+                scope.reused_lease = pending.lease
+            elif cursor is not None:
+                cursor.flush()
             yield
     finally:
         _SCOPE.reset(token)
 
     host = scope.host_output
     if host is None or host.result.new_seq_lens is batch.seq_lens:
+        if cursor is not None:
+            cursor.flush()
         return
 
     adapter = coordinator.adapter
@@ -177,6 +234,8 @@ def _early_verify_scope(original, self, batch, *, overlap):
             self._qsa_queued_draft = _queue_next_draft(
                 self.model_worker, batch, host.result, state.lease
             )
+        if cursor is not None and getattr(self, "_qsa_queued_draft", None) is None:
+            cursor.flush()
     finally:
         state.draft_tail_done.record()
 

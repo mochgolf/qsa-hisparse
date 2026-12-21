@@ -2168,6 +2168,10 @@ class QSAHiSparseRuntime:
             # A failed completion record may leave DMA without a usable event.
             self._drain_graph_streams()
             self.graph_failed_leases.remove(state.lease)
+        cursor = getattr(self, "gdn_handoff", None)
+        if cursor is not None and cursor.pending is not None and cursor.pending[0] is state.lease:
+            with torch.cuda.stream(self.producer_stream):
+                cursor.flush()
         self.record("release_begin", state.lease)
         terminal = torch.cuda.Event()
         if self.producer_stream is None:

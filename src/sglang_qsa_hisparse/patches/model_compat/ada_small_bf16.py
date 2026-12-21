@@ -61,11 +61,27 @@ def _uses_certified_head_graph(runner):
 def _capture_certified_head(original, self, size, forward, variant_label=None, attention_variant=None):
     result = original(self, size, forward, variant_label, attention_variant)
     if size == 1 and variant_label is None and _uses_certified_head_graph(self):
+        cursor_token = None
+        if os.environ.get("SGLANG_QSA_TP1_GDN_HANDOFF") == "1":
+            from sglang_qsa_hisparse.hisparse.gdn_handoff import GDNHandoff, capturing
+
+            qsa = getattr(self.model_runner.hisparse_coordinator, "adapter", None)
+            if (
+                getattr(qsa, "finish_verify_at_scheduler", False)
+                and qsa.verify_width == 4 and qsa.prefix_cache is None
+                and self.model_runner.server_args.disable_radix_cache
+                and not self.model_runner.server_args.enable_linear_replayssm
+                and attention_variant is None
+            ):
+                qsa.gdn_handoff = GDNHandoff(qsa.device)
+                cursor_token = capturing.set(qsa.gdn_handoff)
         token = _certified_head_capture.set(True)
         try:
             original(self, size, forward, _CERTIFIED_HEAD_VARIANT, attention_variant)
         finally:
             _certified_head_capture.reset(token)
+            if cursor_token is not None:
+                capturing.reset(cursor_token)
     return result
 
 

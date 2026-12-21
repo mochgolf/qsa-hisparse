@@ -277,6 +277,16 @@
       ],
       "attach": []
     },
+    "D18": {
+      "feature": "hisparse",
+      "patches": [
+        {
+          "target": "sglang.kernels.ops.mamba.mamba_state_scatter_triton.fused_mamba_state_scatter_with_mask",
+          "hook_type": "around"
+        }
+      ],
+      "attach": []
+    },
     "E03": {
       "feature": "model_compat",
       "patches": [
