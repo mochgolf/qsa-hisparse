@@ -37,7 +37,7 @@ def _packed_verify_chain(
         # Each program loads exactly the tile it later overwrites. No other
         # program reads those rows, including when the accepted step was 0.
         previous = tl.load(previous_step)
-        if previous >= 0:
+        if (previous >= 0) & (previous < STEPS):
             source = snapshots + previous * VALUE_HEADS * WIDTH * WIDTH
     state = tl.load(source + state_offsets).to(tl.float32)
     for step in tl.static_range(STEPS):

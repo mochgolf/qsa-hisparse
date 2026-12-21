@@ -56,26 +56,27 @@ def _queue_next_draft(worker, batch, result, lease):
     """Use the fixed chain's reserved window, without advancing scheduler state."""
     req = batch.reqs[0]
     draft = getattr(worker, "_draft_worker", None)
+    model = getattr(getattr(draft, "draft_runner", None), "model", None)
+    if not getattr(getattr(model, "model", None), "_qsa_extend_last", False):
+        return None
     if (
-        draft is None
-        or worker.adaptive_controller is not None
+        worker.adaptive_controller is not None
         or worker.speculative_num_steps != 3
         or worker.speculative_num_draft_tokens != 4
         or worker.topk != 1
         or draft.cuda_graph_runner is None
         or draft.megakernel is not None
-        or not getattr(getattr(draft.draft_runner.model, "model", None), "_qsa_extend_last", False)
         or result.next_draft_input is None
         or not batch.sampling_info.is_all_greedy
         or batch.sampling_info.penalizer_orchestrator.is_required
         or batch.tree_cache.supports_swa()
-        or any(mm is not None for mm in batch.multimodal_inputs)
+        or any(mm is not None for mm in (batch.multimodal_inputs or ()))
         or req.to_finish is not None
         or req.finished()
-        or req.sampling_params.max_new_tokens - len(req.output_ids) <= 4
+        or req.sampling_params.max_new_tokens - len(req.output_ids) <= worker.speculative_num_draft_tokens
         or req.kv.kv_committed_len != batch.seq_lens_sum
         # Even a full acceptance must leave the entire next chain allocated.
-        or req.kv.kv_allocated_len < batch.seq_lens_sum + 8
+        or req.kv.kv_allocated_len < batch.seq_lens_sum + 2 * worker.speculative_num_draft_tokens
     ):
         return None
 
@@ -230,6 +231,7 @@ def _early_verify_scope(original, self, batch, *, overlap):
         if (
             adapter.verify_width == 4
             and os.environ.get("SGLANG_QSA_TP1_EARLY_DRAFT") == "1"
+            and adapter.prefix_cache is None
         ):
             self._qsa_queued_draft = _queue_next_draft(
                 self.model_worker, batch, host.result, state.lease
