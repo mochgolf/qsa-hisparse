@@ -480,6 +480,7 @@ class QSAHiSparseRuntime:
             from sglang_qsa_hisparse.hisparse.speculative_graph import PackedVerifyCache
             from sglang_qsa_hisparse.hisparse.verify_graph_commit import PackedVerifyCommit
 
+            self._verify_route_owner = None
             self.graph_verify_locs = torch.arange(
                 self.max_requests * self.verify_width,
                 dtype=torch.int64,
@@ -603,6 +604,7 @@ class QSAHiSparseRuntime:
             self.row_slots = self.batch_slots[:count]
             self.real.zero_()
             self.batch_write_locs.zero_()  # Reserved raw row zero, never a lease ring.
+            self._verify_route_owner = None
             self.batch_slots.zero_()
             self.batch_lens.zero_()
             self.graph_seq_lens.zero_()
@@ -777,6 +779,7 @@ class QSAHiSparseRuntime:
             raise errors[0]
 
     def fail_graph_replay(self, cause=None):
+        self._verify_route_owner = None
         saved = self.graph_batch
         if saved is None:
             return
@@ -1594,6 +1597,7 @@ class QSAHiSparseRuntime:
                 self.raw_write_locs = self.batch_write_locs[:count]
                 self.row_slots = self.batch_slots[:count]
                 self.raw_write_locs.copy_(torch.tensor(locations, dtype=torch.int64))
+                self._verify_route_owner = None
                 self.row_slots.copy_(
                     torch.tensor([s.lease.slot for s in states], dtype=torch.int32)
                 )
@@ -1670,13 +1674,20 @@ class QSAHiSparseRuntime:
                     pages.ensure(state.lease.slot, state.seq_len)
             count = len(self.batch_requests)
             self.raw_write_locs = self.graph_verify_locs[: count * width]
-            self.raw_write_locs.copy_(
-                torch.tensor(locations, dtype=torch.int64), non_blocking=True
-            )
-            self.batch_slots[:count].copy_(
-                torch.tensor([s.lease.slot for s in self.batch_requests], dtype=torch.int32),
-                non_blocking=True,
-            )
+            # Both arrays name fixed physical rows, independent of decode
+            # position. Only reuse them for the identical single live lease.
+            # Invalidate before either write so a failed copy cannot be reused.
+            owner = self.batch_requests[0].lease if pages is not None and count == 1 else None
+            if owner is None or self._verify_route_owner is not owner:
+                self._verify_route_owner = None
+                self.raw_write_locs.copy_(
+                    torch.tensor(locations, dtype=torch.int64), non_blocking=True
+                )
+                self.batch_slots[:count].copy_(
+                    torch.tensor([s.lease.slot for s in self.batch_requests], dtype=torch.int32),
+                    non_blocking=True,
+                )
+                self._verify_route_owner = owner
             self.graph_seq_lens[:count].copy_(batch.seq_lens)
             self.real.fill_(count)
         else:
@@ -2227,6 +2238,7 @@ class QSAHiSparseRuntime:
             self.slots.logical_flushed(lease, allocator)
         state = self.requests[lease.req_pool_idx]
         if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
+            self._verify_route_owner = None
             self.verify_cache.pages.retire(lease.slot)
         state.states.clear()
         state.host = None
