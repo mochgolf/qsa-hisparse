@@ -116,6 +116,15 @@ unique target token IDs to enable a compact BF16 draft head. The target
 evaluates the full vocabulary. This option requires the built-in Qwen4 MTP
 model and excludes rejection sampling, LoRA, PP and DP attention.
 
+For one request on SM89 with TP1 P2, a compact draft vocabulary and
+`SGLANG_QSA_TP1_ORDERED_ATTENTION=1`, set
+`SGLANG_QSA_TP1_MTP_EXTEND_LAST=1` to try selected-row draft extension.
+Use three top-1 draft steps and four draft tokens. The draft writes KV
+and compressed index state for all four positions, then scores the QSA
+query and runs routed experts for the last accepted position. The BF16
+router and shared expert keep their four-row shapes to preserve rounding.
+The switch defaults to off. Prefill and target verification are unchanged.
+
 Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
 small-batch projections in draft decode and draft extend.
 
