@@ -354,6 +354,8 @@ def sparse_gqa_fwd_interface_triton_ck(
     max_q: Optional[int] = None,
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
+    *,
+    single_stage: bool = False,
 ):
     k, v = k.contiguous(), v.contiguous()
     kv_is_fp8 = _validate_sparse_gqa_dtypes(q, k, v)
@@ -364,6 +366,10 @@ def sparse_gqa_fwd_interface_triton_ck(
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
+    if single_stage and (block_n, warps) == (16, 1) and kv_is_fp8:
+        # Keep the original ordered 16-token reductions. For the Ada C4
+        # chunk a second pipeline stage just increases register pressure.
+        stages = 1
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,

@@ -82,6 +82,10 @@ from sglang_qsa_hisparse.kernels.qsa_sparse_attn import (
     sparse_gqa_packed_decode_triton,
 )
 from sglang_qsa_hisparse.kernels.qsa_topk import _qsa_stable_topk
+from sglang_qsa_hisparse.kernels.qsa_verify import (
+    shared_key_scores,
+    supports_shared_key_scores,
+)
 from sglang_qsa_hisparse.patches.model_compat.ada_small_bf16 import (
     draft_extend_row,
     target_verify_uses_decode_math,
@@ -495,9 +499,27 @@ def forward_extend(
     pool = self.token_to_kv_pool
     k_buffer = pool.layer_router.read(layer.layer_id).key()
     v_buffer = pool.layer_router.read(layer.layer_id).value()
-    sequence_lens_tensor = torch.tensor(
-        sequence_lens, dtype=torch.int32, device=q.device
-    )
+    chunk_options = {}
+    device_lens = getattr(forward_batch, "seq_lens", None)
+    if (
+        os.environ.get("SGLANG_QSA_TP1_PREFILL_QSA") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and len(sequence_lens) == 1 and extend_lens == [4096]
+        and q.shape == (4096, 16, 256) and q.dtype == torch.bfloat16
+        and topk_indices.shape == (4096, 2051)
+        and isinstance(device_lens, torch.Tensor) and device_lens.shape == (1,)
+        and device_lens.device == q.device
+        and get_parallel().tp_size == 1
+        and torch.cuda.get_device_capability(q.device) == (8, 9)
+    ):
+        # Both sizes are already available. Avoid copying lengths from the
+        # host and synchronizing the stream to fetch max(diff(cu_q)).
+        sequence_lens_tensor = device_lens.to(torch.int32)
+        chunk_options = dict(max_q=extend_lens[0], single_stage=True)
+    else:
+        sequence_lens_tensor = torch.tensor(
+            sequence_lens, dtype=torch.int32, device=q.device
+        )
     cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
     staging_prefix = getattr(self.qsa_hisparse, "prefill_staging_prefix", None)
     staging = (
@@ -542,6 +564,7 @@ def forward_extend(
         cu_seqlens_k,
         sequence_lens_tensor,
         layer.scaling,
+        **chunk_options,
         **self._kv_descale_kwargs(layer, k_buffer),
     )
     return self._pad_extend_output(output, num_output_rows)
@@ -1468,14 +1491,23 @@ def select_decode_tokens(
         and not deterministic
         and not is_batch_invariant_mode_enabled()
     )
-    logits = qsa_mqa_decode(
-        q,
-        compressed_cache,
-        compressed_page_table,
-        compressed_lengths,
-        max_model_len,
-        min_scored_len=self.block_topk if use_fast_topk else 0,
+    # The decode-math scope requires a single, linear top-1 target
+    # verification chain. Four unrelated decode requests cannot share K.
+    score_inputs = (
+        q, compressed_cache, compressed_page_table, compressed_lengths, max_model_len
     )
+    if (
+        use_fast_topk
+        and os.environ.get("SGLANG_QSA_TP1_VERIFY_SHARED_K") == "1"
+        and target_verify_uses_decode_math()
+        and self.compress_ratio == 4
+        and supports_shared_key_scores(*score_inputs)
+    ):
+        logits = shared_key_scores(*score_inputs)
+    else:
+        logits = qsa_mqa_decode(
+            *score_inputs, min_scored_len=self.block_topk if use_fast_topk else 0
+        )
     if use_fast_topk:
         # Decode rows start at zero, so compressed lengths double as row lengths;
         # skip the generic zero-fill + subtract.
