@@ -125,6 +125,23 @@ query and runs routed experts for the last accepted position. The BF16
 router and shared expert keep their four-row shapes to preserve rounding.
 The switch defaults to off. Prefill and target verification are unchanged.
 
+Two additional experimental switches reduce the delay between rounds in
+that profile. Both default to off. Use synchronous scheduling, light P2
+observation, no prefix cache, `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1`,
+`SGLANG_QSA_TP1_VERIFY_SCHEDULER_COMMIT=1` and
+`SGLANG_QSA_TP1_EARLY_VERIFY_OUTPUT=1`.
+
+- `SGLANG_QSA_TP1_EARLY_DRAFT=1` queues the next greedy draft after
+  selected-row extension. Both four-token windows must fit in the current
+  reservation. Only the immediately following forward for the same
+  request, KV lease and sequence can consume that draft.
+- `SGLANG_QSA_TP1_GDN_HANDOFF=1` additionally lets the certified greedy
+  graph read the last accepted FP32 GDN snapshot directly. This requires
+  `SGLANG_QSA_TP1_CERTIFIED_GREEDY_HEAD=1`, disabled radix caching, and
+  no ReplaySSM or state tracking. All layers must use the packed GDN
+  recurrence. A batch or graph change or request release commits the
+  pending state through the native scatter before scratch reuse.
+
 Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
 small-batch projections in draft decode and draft extend.
 
