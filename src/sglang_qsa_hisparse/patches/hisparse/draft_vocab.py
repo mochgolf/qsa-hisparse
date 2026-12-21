@@ -129,6 +129,6 @@ def _compact_draft_head(_result, worker):
     ):
         # Only the single-layer MTP wrapper consumes both outputs by select_index.
         model.model._qsa_extend_last = True
-        logger.info("Qwen4 MTP enabled single-row FFN for four-row draft extend")
+        logger.info("Qwen4 MTP enabled selected-row QSA and routed experts for draft extend")
     worker.hot_token_id = torch.tensor(ids, device=weight.device, dtype=torch.long)
     logger.info("Qwen4 MTP draft head: %d tokens (full target head: %d)", len(ids), target_head.org_vocab_size)

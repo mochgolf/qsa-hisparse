@@ -140,6 +140,38 @@ _PARITY_PROJECTION_PLANS = {
 }
 
 
+_extend_row = ContextVar("qsa_mtp_extend_row", default=None)
+
+
+def _draft_extend_index(model, input_ids, batch):
+    if (
+        not getattr(model, "_qsa_extend_last", False)
+        or batch.batch_size != 1
+        or input_ids is None
+        or input_ids.shape != (4,)
+        or not input_ids.is_cuda
+        or model.start_layer != 0
+        or model.end_layer != 1
+        or model.has_ple
+        or not model.layers[0].is_qsa
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    info = batch.spec_info
+    index = getattr(info, "select_index", None)
+    if (
+        index is None
+        or index.shape != (1,)
+        or index.dtype != torch.int64
+        or index.device != input_ids.device
+        or getattr(info, "num_tokens_per_req", None) != 4
+        or getattr(info, "num_front_tokens", None) != 0
+        or getattr(info, "num_tokens_for_logprob_per_req", None) != 1
+    ):
+        return None
+    return index
+
+
 @patch(
     "sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward",
     "around",
@@ -149,6 +181,14 @@ _PARITY_PROJECTION_PLANS = {
 )
 def _small_projection_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
     mode = forward_batch.forward_mode
+    if mode.is_draft_extend_v2():
+        index = _draft_extend_index(getattr(self, "model", None), input_ids, forward_batch)
+        if index is not None:
+            token = _extend_row.set(index)
+            try:
+                return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+            finally:
+                _extend_row.reset(token)
     if (
         os.environ.get("SGLANG_QSA_SM89_SKINNY_BF16") != "1"
         or not (mode.is_decode() or mode.is_draft_extend_v2())
@@ -473,6 +513,30 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
     reason="Keep native single-row Marlin partitions while sharing projection and verify launches across rows.",
 )
 def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
+    index = _extend_row.get()
+    if (
+        index is not None
+        and not defer_finalize
+        and not self.enable_shared_expert_fusion
+        and hidden_states.shape == (4, 2048)
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        # Keep the original four-row BF16 GEMMs, including the router. A GEMV
+        # can round differently and change the next draft even with greedy MTP.
+        logits, _ = self.gate(hidden_states)
+        topk = self.topk(hidden_states, logits)
+        if isinstance(topk, StandardTopKOutput):
+            selected = StandardTopKOutput(
+                topk.topk_weights.index_select(0, index),
+                topk.topk_ids.index_select(0, index),
+                logits.index_select(0, index),
+            )
+            routed = self.experts(hidden_states.index_select(0, index), selected)
+            # The shared expert gate adds in-place and requires distinct rows.
+            return torch.zeros_like(hidden_states).index_copy_(0, index, routed)
+        return self.experts(hidden_states, topk)
     if (
         target_verify_uses_decode_math()
         and hidden_states.ndim == 2
