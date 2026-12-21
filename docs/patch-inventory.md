@@ -855,6 +855,10 @@ configuration; the old Z02 copy would discard it.
   `_get_best_config`, preserving reference launch geometry even under global
   batch-invariant mode. Its unchanged native table data remains protected
   by the full-module fingerprint carried by the native selector dependency.
+- Q12 packs shared draft indices before FA2 counting and extraction.
+  The MTP lookup appends a live tail after a fixed-width selection that
+  can contain padding. Packing preserves selection order and guarantees
+  a producer for each row consumed by the compact attention path.
 - Q08 and Q12 use #46990's typed KV read routes. Both declare the router
   factories and read/wait/key/value methods as model_compat dependencies,
   so compatibility-only activation also rejects router source drift and
@@ -873,9 +877,11 @@ configuration; the old Z02 copy would discard it.
   together; #45462's inactive-prefix-count ABI and #46134's fused activation
   are not mixed into the reference kernel. H08 follows the `hc_mix_splitk`
   module relocation while keeping the stable reference arithmetic.
-  With `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1`, P2 W4A16 prefill batches
-  over 32 rows with 256 local experts and BF16 scales sort routes by flattened
-  route index within each expert. The fast tiled split-K GEMM still runs.
+  With `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1`, P2 W4A16 batches with 256
+  local experts and BF16 scales sort routes by flattened index within each
+  expert above 32 rows or 64 token/expert pairs. This covers multi-request
+  verification beyond the native stable placement limit. The fast tiled
+  split-K GEMM still runs.
 - E08 selectively includes #38900's nonlocal warning boolean (head
   `9f0056b7889362b66d899c5797bf527f034d85a0`): the nested loader no longer
   owns itself, releasing the pre-repack parameter snapshot before cyclic GC.

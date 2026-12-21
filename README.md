@@ -165,8 +165,20 @@ Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
 small-batch projections in draft decode and draft extend.
 
 Set `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1` to keep the expert route order
-stable in large P2 W4A16 prefill batches. The fast QSA top-k path can
-still differ between repeated greedy runs.
+stable in P2 W4A16 prefill and verification with 256 local experts and
+BF16 scales. Three and four concurrent four-row verification chains exceed
+the native 64-route stable sort limit. The fast split-K GEMM still runs.
+Repeatability for a fixed schedule does not imply invariance across batches.
+
+For TP1 DIRECT verification, `SGLANG_QSA_TP1_VERIFY_HOT_VMM=1` maps
+committed prefixes on demand. `SGLANG_QSA_TP1_VERIFY_HOT_KEEP_TOKENS=131072`
+allows the first slot to retain up to 128K tokens of physical backing at
+idle. With `SGLANG_QSA_TP1_VERIFY_HOT_DEFER_UNMAP=1`, secondary mappings
+within the same per-slot limit can survive a short batch tail. The scheduler
+returns logical slots immediately. It releases deferred mappings when a
+new request arrives, the last request exits, or the round limit is reached,
+whichever comes first. The limit equals the verification width (four rounds
+for three-step MTP). This can move cleanup past the last response.
 
 Set `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1` with P2 offload and light
 observation to enqueue draft extend before waiting for the acceptance
