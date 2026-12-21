@@ -1914,6 +1914,10 @@ class QSAHiSparseRuntime:
             state.offloaded = True
         done = torch.cuda.Event()
         done.record()
+        # Establish the prompt prefix while the handoff's last writes finish.
+        # Verification still grows the prefix when new C4 records are committed.
+        if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
+            self.verify_cache.pages.ensure(lease.slot, prompt_len)
         done.synchronize()
         state.handoff_event = done
         self.slots.finish_handoff(lease, done)
