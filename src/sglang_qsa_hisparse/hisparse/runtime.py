@@ -510,6 +510,9 @@ class QSAHiSparseRuntime:
                 ),
             )
             if self.verify_cache.pages is not None:
+                self._defer_verify_unmap = (
+                    os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_DEFER_UNMAP") == "1"
+                )
                 self.verify_cache.pages.set_keep_limit(
                     int(os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_KEEP_TOKENS", "0"))
                 )
@@ -1120,6 +1123,8 @@ class QSAHiSparseRuntime:
         return state
 
     def _acquire_request(self, req_idx, rid):
+        if getattr(self, "_defer_verify_unmap", False):
+            self.verify_cache.pages.flush_retired()
         lease = self.slots.acquire(
             req_idx, int(self.req_pool.req_generation[req_idx]), rid
         )
@@ -1670,6 +1675,8 @@ class QSAHiSparseRuntime:
         if graph:
             pages = self.verify_cache.pages
             if pages is not None:
+                if getattr(self, "_defer_verify_unmap", False):
+                    pages.advance()
                 for state in self.batch_requests:
                     pages.ensure(state.lease.slot, state.seq_len)
             count = len(self.batch_requests)
@@ -2239,7 +2246,12 @@ class QSAHiSparseRuntime:
         state = self.requests[lease.req_pool_idx]
         if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
             self._verify_route_owner = None
-            self.verify_cache.pages.retire(lease.slot)
+            # The logical and host lease still ends immediately. Keep only
+            # the physical backing for at most one verify width of rounds.
+            grace = 0
+            if getattr(self, "_defer_verify_unmap", False) and len(self.requests) > 1:
+                grace = self.verify_width
+            self.verify_cache.pages.retire(lease.slot, grace=grace)
         state.states.clear()
         state.host = None
         self.batch_requests = [s for s in self.batch_requests if s.lease != lease]

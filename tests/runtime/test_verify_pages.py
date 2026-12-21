@@ -120,6 +120,27 @@ def test_direct_graph_reuse_and_growth(monkeypatch):
         assert pages.mapped_bytes == anchor
         with pytest.raises(ValueError, match="retained prefix"):
             pages.set_keep_limit(16385)
+
+        # A retiring secondary may stay mapped across a short batch tail.
+        # Later exits cannot extend the deadline. The final request, an
+        # explicit flush before reuse, or expiry returns its physical pages.
+        for trigger in ("expiry", "last", "admission"):
+            pages.prepare(0, 8192)
+            pages.prepare(1, 8192)
+            pages.retire(1, grace=2)
+            pages.advance()
+            assert pages.mapped_bytes == 32 << 20
+            if trigger == "last":
+                pages.retire(0)
+            elif trigger == "admission":
+                pages.flush_retired()
+            else:
+                pages.advance()
+                assert pages.mapped_bytes == 32 << 20
+                pages.advance()
+            assert pages.mapped_bytes == 16 << 20
+        pages.release(0)
+        assert pages.mapped_bytes == anchor
     finally:
         torch.cuda.synchronize()
         pages.close()

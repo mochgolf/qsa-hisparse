@@ -39,6 +39,8 @@ class DirectVerifyPages:
         self._minimum = [granule] + [0] * (leases - 1)
         self._mapped = self._minimum.copy()
         self._keep_limit = 0
+        self._retired = set()
+        self._remaining = 0
         self._extents = [[] for _ in range(leases)]
         self._va = VmmReservation(layers * self._stride, self._prop, device.index)
         try:
@@ -70,10 +72,32 @@ class DirectVerifyPages:
                 self.release(0)
         self.ensure(slot, committed)
 
-    def retire(self, slot: int) -> None:
-        # The allocator returns the lowest available slot first. Retain at
-        # most one backing, never the previous lease's logical cache entries.
+    def flush_retired(self) -> None:
+        """Release drained secondary mappings before admission or at batch end."""
+        while self._retired:
+            self.release(next(iter(self._retired)))
+        self._remaining = 0
+
+    def advance(self) -> None:
+        """Bound the delay from the first retired slot, independent of later exits."""
+        if self._retired:
+            if not self._remaining:
+                self.flush_retired()
+            else:
+                self._remaining -= 1
+
+    def retire(self, slot: int, *, grace: int = 0) -> None:
+        # No outstanding request, or immediate-release policy.
+        if not grace:
+            self.flush_retired()
+        # Only the first backing may survive an empty batch. Never retain
+        # logical tags or transfer ownership of a still-mapped secondary.
         if slot == 0 and self._mapped[0] <= self._keep_limit:
+            return
+        if grace and slot and 0 < self._mapped[slot] <= self._keep_limit:
+            if not self._retired:
+                self._remaining = grace
+            self._retired.add(slot)
             return
         self.release(slot)
 
@@ -119,6 +143,7 @@ class DirectVerifyPages:
         """Caller has drained the lease. Reset cache tags before the next use."""
         self._unmap_to(self._extents[slot], 0)
         self._mapped[slot] = self._minimum[slot]
+        self._retired.discard(slot)
 
     def close(self):
         for slot in range(len(self._extents)):
