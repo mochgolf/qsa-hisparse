@@ -83,6 +83,14 @@ class TestPackedDecodeKernelContract(unittest.TestCase):
                 q, k, k, indices, cu_q, cu_k, kv_lens, 0.125,
                 max_q=2, k_scale=2.0, v_scale=3.0,
             )
+            self.assertEqual(kernel.kwargs["num_stages"], 2)
+            sparse_attn.sparse_gqa_fwd_interface_triton_ck(
+                q, k, k, indices, cu_q, cu_k, kv_lens, 0.125,
+                max_q=2, k_scale=2.0, v_scale=3.0, single_stage=True,
+            )
+            self.assertEqual(kernel.kwargs["num_stages"], 1)
+            self.assertEqual(kernel.kwargs["BLOCK_N"], 16)
+            self.assertEqual(kernel.kwargs["num_warps"], 1)
         self.assertEqual(output.shape, q.shape)
         self.assertEqual(kernel.grid, (2, 2))
         self.assertEqual(kernel.args[8:12], (0.125, 2.0, 3.0, 3))

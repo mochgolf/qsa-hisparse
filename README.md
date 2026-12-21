@@ -142,6 +142,25 @@ observation, no prefix cache, `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1`,
   recurrence. A batch or graph change or request release commits the
   pending state through the native scatter before scratch reuse.
 
+The following independent switches default to off. They target the same
+SM89 TP1 P2 profile with G128 W4A16 experts and BF16 activations.
+
+- `SGLANG_QSA_TP1_PREFILL_MOE_CLEAR=1` with stable Marlin placement
+  initializes only skipped expert routes before each projection in a full
+  4096-token prefill chunk. The projections overwrite all live rows.
+- `SGLANG_QSA_TP1_VERIFY_SHARED_EXPERTS=1` with
+  `SGLANG_QSA_TP1_VERIFY_GROUPED_MARLIN=1` and
+  `SGLANG_QSA_TP1_VERIFY_PARITY=1` reuses down-projection weights across
+  four target rows on 128 SMs. Gate/up keeps its row-wise split-K order.
+- `SGLANG_QSA_TP1_PREFILL_QSA=1` passes known lengths to chunked attention
+  for a single 4096-token chunk with a prefix. FP8 K/V uses one pipeline
+  stage with the same ordered 16-token tiles.
+- `SGLANG_QSA_TP1_VERIFY_SHARED_K=1` with
+  `SGLANG_QSA_TP1_VERIFY_PARITY=1` shares compressed keys across a single
+  four-row top-1 target verification chain. This needs 65536 compressed
+  positions and the stable ordered top-512 path. Every row retains its
+  own visible length.
+
 Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
 small-batch projections in draft decode and draft extend.
 

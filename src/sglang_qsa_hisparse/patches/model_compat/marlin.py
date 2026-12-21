@@ -27,7 +27,7 @@ from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
     situ_and_mul,
     swiglu_limit_func,
 )
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang_qsa_hisparse.features import MODEL_COMPAT
@@ -250,9 +250,17 @@ def fused_marlin_moe(
     )
     sparse_clear = (
         os.environ.get("SGLANG_QSA_TP1_PREFILL_MOE_CLEAR") == "1"
+        and os.environ.get("SGLANG_QSA_STABLE_MARLIN_PLACEMENT") == "1"
         and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
         and not deterministic
         and expert_map is None
+        and global_num_experts == E
+        and is_k_full and w1_zeros is None and w2_zeros is None
+        and w1_scale.dtype == w2_scale.dtype == torch.bfloat16
+        and (
+            not get_context().is_config_namespace_published("parallel")
+            or get_parallel().tp_size == 1
+        )
         and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
         and (M, K, N, gemm1_n, E, topk, num_bits) == (4096, 2048, 512, 1024, 256, 8, 4)
         and w1_scale.shape == (256, 16, 1024) and w2_scale.shape == (256, 4, 2048)
