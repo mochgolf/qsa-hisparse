@@ -1133,5 +1133,47 @@ class TestQSAHiSparseRuntime(unittest.TestCase):
             self.assertEqual(len(a.slots.free_slots), 2)
 
 
+def test_direct_verify_route_reuse_obeys_lease_and_batch_changes():
+    pages = SimpleNamespace(ensure=Mock())
+    adapter = SimpleNamespace(
+        verify_cache=SimpleNamespace(pages=pages),
+        _verify_route_owner=None, verify_width=4, capacity=262144,
+        real=torch.zeros(1, dtype=torch.int32),
+        graph_seq_lens=torch.zeros(2, dtype=torch.int32),
+        batch_slots=torch.zeros(2, dtype=torch.int32),
+        graph_verify_locs=torch.zeros(8, dtype=torch.int64),
+        slots=SimpleNamespace(verify_slice=lambda lease: slice(20 + lease.slot * 4, 24 + lease.slot * 4)),
+        record=Mock(),
+    )
+    first, second = SimpleNamespace(slot=1, rid="one"), SimpleNamespace(slot=0, rid="zero")
+
+    def step(length, *leases):
+        adapter.batch_requests = [
+            SimpleNamespace(lease=lease, offloaded=True, seq_len=length)
+            for lease in leases
+        ]
+        batch = SimpleNamespace(
+            out_cache_loc=torch.empty(4 * len(leases)),
+            seq_lens=torch.full((len(leases),), length, dtype=torch.int32),
+        )
+        QSAHiSparseRuntime._begin_verify(adapter, batch, batch.seq_lens.tolist(), graph=True)
+        assert adapter.batch_slots[:len(leases)].tolist() == [lease.slot for lease in leases]
+        assert adapter.graph_seq_lens[:len(leases)].tolist() == batch.seq_lens.tolist()
+        assert adapter.raw_write_locs.tolist() == [
+            20 + 4 * lease.slot + row for lease in leases for row in range(4)
+        ]
+
+    step(8192, first)
+    with patch.object(torch, "tensor", side_effect=AssertionError("redundant route upload")):
+        step(8196, first)
+    pages.ensure.assert_called_with(1, 8196)
+    step(8200, second, first)
+    step(8204, first)
+    # A later generation with the same slot is a distinct owner.
+    adapter.graph_verify_locs.fill_(-1)
+    step(16, SimpleNamespace(slot=1, rid="one"))
+    assert pages.ensure.call_count == 6
+
+
 if __name__ == "__main__":
     unittest.main()

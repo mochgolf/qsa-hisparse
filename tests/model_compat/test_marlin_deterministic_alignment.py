@@ -101,7 +101,10 @@ def test_all_filtered_and_strided_pairs():
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "tokens,block,pattern",
-    [(17, 8, "filtered"), (337, 16, "random"), (1369, 48, "random"), (4096, 64, "skewed")],
+    [
+        (12, 8, "random"), (16, 8, "skewed"), (17, 8, "filtered"),
+        (337, 16, "random"), (1369, 48, "random"), (4096, 64, "skewed"),
+    ],
 )
 def test_marlin_prefill_route_placement(tokens, block, pattern):
     from sglang_qsa_hisparse.kernels.marlin_prefill_align import moe_align_prefill_routes

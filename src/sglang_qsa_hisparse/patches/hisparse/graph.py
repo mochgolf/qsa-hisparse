@@ -640,6 +640,11 @@ def _qsa_graph_replay_scope(original, self, forward_batch, *args, **kwargs):
                 else self.bs
             )
             qsa.prepare_graph_replay(forward_batch, count)
+            cursor = getattr(qsa, "gdn_handoff", None)
+            if cursor is not None:
+                from .early_verify_output import prepare_gdn_replay
+
+                prepare_gdn_replay(cursor, qsa, self, forward_batch)
         return original(self, forward_batch, *args, **kwargs)
 
 

@@ -480,6 +480,7 @@ class QSAHiSparseRuntime:
             from sglang_qsa_hisparse.hisparse.speculative_graph import PackedVerifyCache
             from sglang_qsa_hisparse.hisparse.verify_graph_commit import PackedVerifyCommit
 
+            self._verify_route_owner = None
             self.graph_verify_locs = torch.arange(
                 self.max_requests * self.verify_width,
                 dtype=torch.int64,
@@ -499,11 +500,22 @@ class QSAHiSparseRuntime:
                 verify_width=self.verify_width,
                 refetch_stats=self.refetch_stats,
                 hot_blocks=int(hot_blocks) if hot_blocks is not None else None,
+                demand_map=(
+                    self.geometry.tp_size == 1
+                    and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_VMM") == "1"
+                ),
                 fifo=(
                     self.geometry.tp_size == 1
                     and os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_FIFO") == "1"
                 ),
             )
+            if self.verify_cache.pages is not None:
+                self._defer_verify_unmap = (
+                    os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_DEFER_UNMAP") == "1"
+                )
+                self.verify_cache.pages.set_keep_limit(
+                    int(os.environ.get("SGLANG_QSA_TP1_VERIFY_HOT_KEEP_TOKENS", "0"))
+                )
             self.verify_commit = PackedVerifyCommit(
                 self.full,
                 self.host_slabs,
@@ -595,6 +607,7 @@ class QSAHiSparseRuntime:
             self.row_slots = self.batch_slots[:count]
             self.real.zero_()
             self.batch_write_locs.zero_()  # Reserved raw row zero, never a lease ring.
+            self._verify_route_owner = None
             self.batch_slots.zero_()
             self.batch_lens.zero_()
             self.graph_seq_lens.zero_()
@@ -769,6 +782,7 @@ class QSAHiSparseRuntime:
             raise errors[0]
 
     def fail_graph_replay(self, cause=None):
+        self._verify_route_owner = None
         saved = self.graph_batch
         if saved is None:
             return
@@ -1109,6 +1123,8 @@ class QSAHiSparseRuntime:
         return state
 
     def _acquire_request(self, req_idx, rid):
+        if getattr(self, "_defer_verify_unmap", False):
+            self.verify_cache.pages.flush_retired()
         lease = self.slots.acquire(
             req_idx, int(self.req_pool.req_generation[req_idx]), rid
         )
@@ -1586,6 +1602,7 @@ class QSAHiSparseRuntime:
                 self.raw_write_locs = self.batch_write_locs[:count]
                 self.row_slots = self.batch_slots[:count]
                 self.raw_write_locs.copy_(torch.tensor(locations, dtype=torch.int64))
+                self._verify_route_owner = None
                 self.row_slots.copy_(
                     torch.tensor([s.lease.slot for s in states], dtype=torch.int32)
                 )
@@ -1656,15 +1673,28 @@ class QSAHiSparseRuntime:
         # QSA index-K still uses logical out_cache_loc. Only target K/V
         # writes are redirected to the physical proposal rows.
         if graph:
+            pages = self.verify_cache.pages
+            if pages is not None:
+                if getattr(self, "_defer_verify_unmap", False):
+                    pages.advance()
+                for state in self.batch_requests:
+                    pages.ensure(state.lease.slot, state.seq_len)
             count = len(self.batch_requests)
             self.raw_write_locs = self.graph_verify_locs[: count * width]
-            self.raw_write_locs.copy_(
-                torch.tensor(locations, dtype=torch.int64), non_blocking=True
-            )
-            self.batch_slots[:count].copy_(
-                torch.tensor([s.lease.slot for s in self.batch_requests], dtype=torch.int32),
-                non_blocking=True,
-            )
+            # Both arrays name fixed physical rows, independent of decode
+            # position. Only reuse them for the identical single live lease.
+            # Invalidate before either write so a failed copy cannot be reused.
+            owner = self.batch_requests[0].lease if pages is not None and count == 1 else None
+            if owner is None or self._verify_route_owner is not owner:
+                self._verify_route_owner = None
+                self.raw_write_locs.copy_(
+                    torch.tensor(locations, dtype=torch.int64), non_blocking=True
+                )
+                self.batch_slots[:count].copy_(
+                    torch.tensor([s.lease.slot for s in self.batch_requests], dtype=torch.int32),
+                    non_blocking=True,
+                )
+                self._verify_route_owner = owner
             self.graph_seq_lens[:count].copy_(batch.seq_lens)
             self.real.fill_(count)
         else:
@@ -1906,6 +1936,10 @@ class QSAHiSparseRuntime:
             state.offloaded = True
         done = torch.cuda.Event()
         done.record()
+        # Establish the prompt prefix while the handoff's last writes finish.
+        # Verification still grows the prefix when new C4 records are committed.
+        if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
+            self.verify_cache.pages.prepare(lease.slot, prompt_len)
         done.synchronize()
         state.handoff_event = done
         self.slots.finish_handoff(lease, done)
@@ -2168,6 +2202,10 @@ class QSAHiSparseRuntime:
             # A failed completion record may leave DMA without a usable event.
             self._drain_graph_streams()
             self.graph_failed_leases.remove(state.lease)
+        cursor = getattr(self, "gdn_handoff", None)
+        if cursor is not None and cursor.pending is not None and cursor.pending[0] is state.lease:
+            with torch.cuda.stream(self.producer_stream):
+                cursor.flush()
         self.record("release_begin", state.lease)
         terminal = torch.cuda.Event()
         if self.producer_stream is None:
@@ -2206,6 +2244,14 @@ class QSAHiSparseRuntime:
         if self.slots.phases[lease.req_pool_idx] == "drained":
             self.slots.logical_flushed(lease, allocator)
         state = self.requests[lease.req_pool_idx]
+        if getattr(self, "verify_graph_enabled", False) and self.verify_cache.pages is not None:
+            self._verify_route_owner = None
+            # The logical and host lease still ends immediately. Keep only
+            # the physical backing for at most one verify width of rounds.
+            grace = 0
+            if getattr(self, "_defer_verify_unmap", False) and len(self.requests) > 1:
+                grace = self.verify_width
+            self.verify_cache.pages.retire(lease.slot, grace=grace)
         state.states.clear()
         state.host = None
         self.batch_requests = [s for s in self.batch_requests if s.lease != lease]

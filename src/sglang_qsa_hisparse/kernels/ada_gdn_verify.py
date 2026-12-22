@@ -5,11 +5,13 @@ import triton
 import triton.language as tl
 from sglang.kernels.ops.attention.fla.op import exp
 
+from sglang_qsa_hisparse.hisparse.gdn_handoff import capturing
+
 
 @triton.jit
 def _packed_verify_chain(
     q, k, v, a, b, A_log, dt_bias, initial, initial_index, snapshots, snapshot_index, out,
-    Q_STEP: tl.constexpr, K_STEP: tl.constexpr, V_STEP: tl.constexpr,
+    previous_step, Q_STEP: tl.constexpr, K_STEP: tl.constexpr, V_STEP: tl.constexpr,
     A_STEP: tl.constexpr, B_STEP: tl.constexpr, INITIAL_SLOT: tl.constexpr,
     SNAPSHOT_SLOT: tl.constexpr, SCALE: tl.constexpr,
     HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, WIDTH: tl.constexpr,
@@ -30,7 +32,14 @@ def _packed_verify_chain(
         return
 
     state_offsets = value_head * WIDTH * WIDTH + vv[:, None] * WIDTH + vk[None, :]
-    state = tl.load(initial + source_slot * INITIAL_SLOT + state_offsets).to(tl.float32)
+    source = initial + source_slot * INITIAL_SLOT
+    if previous_step is not None:
+        # Each program loads exactly the tile it later overwrites. No other
+        # program reads those rows, including when the accepted step was 0.
+        previous = tl.load(previous_step)
+        if (previous >= 0) & (previous < STEPS):
+            source = snapshots + previous * VALUE_HEADS * WIDTH * WIDTH
+    state = tl.load(source + state_offsets).to(tl.float32)
     for step in tl.static_range(STEPS):
         query = tl.load(q + step * Q_STEP + qk_head * WIDTH + vk).to(tl.float32)
         key = tl.load(k + step * K_STEP + qk_head * WIDTH + vk).to(tl.float32)
@@ -92,9 +101,13 @@ def packed_gdn_verify(
     # independent state rows enough CTAs to hide snapshot store latency.
     block = 4
     out = q.new_empty(v.shape)
+    handoff = capturing.get()
+    if handoff is not None:
+        handoff.layers.add((ssm_states.data_ptr(), intermediate_states_buffer.data_ptr()))
     _packed_verify_chain[(width // block, value_heads)](
         q, k, v, a, b, A_log, dt_bias, ssm_states, cache_indices,
         intermediate_states_buffer, intermediate_state_indices, out,
+        handoff.step if handoff is not None else None,
         q.stride(1), k.stride(1), v.stride(1), a.stride(0), b.stride(0),
         ssm_states.stride(0), intermediate_states_buffer.stride(0), width ** -0.5,
         heads, value_heads, width, block, steps, num_warps=1, num_stages=3,

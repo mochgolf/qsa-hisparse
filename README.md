@@ -116,12 +116,69 @@ unique target token IDs to enable a compact BF16 draft head. The target
 evaluates the full vocabulary. This option requires the built-in Qwen4 MTP
 model and excludes rejection sampling, LoRA, PP and DP attention.
 
+For one request on SM89 with TP1 P2, a compact draft vocabulary and
+`SGLANG_QSA_TP1_ORDERED_ATTENTION=1`, set
+`SGLANG_QSA_TP1_MTP_EXTEND_LAST=1` to try selected-row draft extension.
+Use three top-1 draft steps and four draft tokens. The draft writes KV
+and compressed index state for all four positions, then scores the QSA
+query and runs routed experts for the last accepted position. The BF16
+router and shared expert keep their four-row shapes to preserve rounding.
+The switch defaults to off. Prefill and target verification are unchanged.
+
+Two additional experimental switches reduce the delay between rounds in
+that profile. Both default to off. Use synchronous scheduling, light P2
+observation, no prefix cache, `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1`,
+`SGLANG_QSA_TP1_VERIFY_SCHEDULER_COMMIT=1` and
+`SGLANG_QSA_TP1_EARLY_VERIFY_OUTPUT=1`.
+
+- `SGLANG_QSA_TP1_EARLY_DRAFT=1` queues the next greedy draft after
+  selected-row extension. Both four-token windows must fit in the current
+  reservation. Only the immediately following forward for the same
+  request, KV lease and sequence can consume that draft.
+- `SGLANG_QSA_TP1_GDN_HANDOFF=1` additionally lets the certified greedy
+  graph read the last accepted FP32 GDN snapshot directly. This requires
+  `SGLANG_QSA_TP1_CERTIFIED_GREEDY_HEAD=1`, disabled radix caching, and
+  no ReplaySSM or state tracking. All layers must use the packed GDN
+  recurrence. A batch or graph change or request release commits the
+  pending state through the native scatter before scratch reuse.
+
+The following independent switches default to off. They target the same
+SM89 TP1 P2 profile with G128 W4A16 experts and BF16 activations.
+
+- `SGLANG_QSA_TP1_PREFILL_MOE_CLEAR=1` with stable Marlin placement
+  initializes only skipped expert routes before each projection in a full
+  4096-token prefill chunk. The projections overwrite all live rows.
+- `SGLANG_QSA_TP1_VERIFY_SHARED_EXPERTS=1` with
+  `SGLANG_QSA_TP1_VERIFY_GROUPED_MARLIN=1` and
+  `SGLANG_QSA_TP1_VERIFY_PARITY=1` reuses down-projection weights across
+  four target rows on 128 SMs. Gate/up keeps its row-wise split-K order.
+- `SGLANG_QSA_TP1_PREFILL_QSA=1` passes known lengths to chunked attention
+  for a single 4096-token chunk with a prefix. FP8 K/V uses one pipeline
+  stage with the same ordered 16-token tiles.
+- `SGLANG_QSA_TP1_VERIFY_SHARED_K=1` with
+  `SGLANG_QSA_TP1_VERIFY_PARITY=1` shares compressed keys across a single
+  four-row top-1 target verification chain. This needs 65536 compressed
+  positions and the stable ordered top-512 path. Every row retains its
+  own visible length.
+
 Set `SGLANG_QSA_SM89_SKINNY_BF16=1` for the experimental Ada TP2
 small-batch projections in draft decode and draft extend.
 
 Set `SGLANG_QSA_STABLE_MARLIN_PLACEMENT=1` to keep the expert route order
-stable in large P2 W4A16 prefill batches. The fast QSA top-k path can
-still differ between repeated greedy runs.
+stable in P2 W4A16 prefill and verification with 256 local experts and
+BF16 scales. Three and four concurrent four-row verification chains exceed
+the native 64-route stable sort limit. The fast split-K GEMM still runs.
+Repeatability for a fixed schedule does not imply invariance across batches.
+
+For TP1 DIRECT verification, `SGLANG_QSA_TP1_VERIFY_HOT_VMM=1` maps
+committed prefixes on demand. `SGLANG_QSA_TP1_VERIFY_HOT_KEEP_TOKENS=131072`
+allows the first slot to retain up to 128K tokens of physical backing at
+idle. With `SGLANG_QSA_TP1_VERIFY_HOT_DEFER_UNMAP=1`, secondary mappings
+within the same per-slot limit can survive a short batch tail. The scheduler
+returns logical slots immediately. It releases deferred mappings when a
+new request arrives, the last request exits, or the round limit is reached,
+whichever comes first. The limit equals the verification width (four rounds
+for three-step MTP). This can move cleanup past the last response.
 
 Set `SGLANG_QSA_DEFER_VERIFY_HOST_COMMIT=1` with P2 offload and light
 observation to enqueue draft extend before waiting for the acceptance

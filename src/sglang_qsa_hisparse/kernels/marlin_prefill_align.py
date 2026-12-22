@@ -8,6 +8,19 @@ import triton.language as tl
 
 
 @triton.jit
+def _clear_skipped_routes(ids, out, width: tl.constexpr):
+    route = tl.program_id(0)
+    expert = tl.load(ids + route)
+    if (expert < 0) | (expert >= 256):
+        tl.store(out + route * width + tl.arange(0, width), 0.0)
+
+
+def clear_skipped_routes(ids, out):
+    """The unsharded G128 GEMMs overwrite every element of each live row."""
+    _clear_skipped_routes[(ids.numel(),)](ids, out, out.shape[1], num_warps=1)
+
+
+@triton.jit
 def _expert_spans(
     labels,
     bounds,

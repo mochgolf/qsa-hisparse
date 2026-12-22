@@ -27,7 +27,7 @@ from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
     situ_and_mul,
     swiglu_limit_func,
 )
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang_qsa_hisparse.features import MODEL_COMPAT
@@ -140,14 +140,15 @@ def fused_marlin_moe(
         and w1_scale.dtype == w2_scale.dtype == torch.bfloat16
         and num_bits == 4
         and w1.shape[0] == 256
-        and hidden_states.shape[0] > 32
+        and (hidden_states.shape[0] > 32 or topk_ids.numel() > 64)
     ):
         from sglang_qsa_hisparse.kernels.marlin_prefill_align import (
             moe_align_prefill_routes,
         )
 
-        # Keep the fast split-K GEMM. Fix the route order that determines its
-        # split-K grouping for large prefill batches.
+        # The pinned native small-numel sort stops at 64 pairs. Three or
+        # four requests verifying four rows each already have 96/128 pairs.
+        # Atomic placement above that cutoff changes split-K grouping.
         moe_align_block_size = moe_align_prefill_routes
 
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
@@ -248,8 +249,28 @@ def fused_marlin_moe(
         device=hidden_states.device,
         dtype=hidden_states.dtype,
     )
-    # Marlin skips masked expert rows, so their shared cache must start at zero.
-    intermediate_cache13 = torch.zeros(
+    sparse_clear = (
+        os.environ.get("SGLANG_QSA_TP1_PREFILL_MOE_CLEAR") == "1"
+        and os.environ.get("SGLANG_QSA_STABLE_MARLIN_PLACEMENT") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and not deterministic
+        and expert_map is None
+        and global_num_experts == E
+        and is_k_full and w1_zeros is None and w2_zeros is None
+        and w1_scale.dtype == w2_scale.dtype == torch.bfloat16
+        and (
+            not get_context().is_config_namespace_published("parallel")
+            or get_parallel().tp_size == 1
+        )
+        and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+        and (M, K, N, gemm1_n, E, topk, num_bits) == (4096, 2048, 512, 1024, 256, 8, 4)
+        and w1_scale.shape == (256, 16, 1024) and w2_scale.shape == (256, 4, 2048)
+        and topk_ids.is_contiguous() and topk_ids.dtype == torch.int32
+        and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+    )
+    # The two GEMMs share storage but have different row widths. Initialize
+    # masked rows in each view immediately before its producer runs.
+    intermediate_cache13 = (torch.empty if sparse_clear else torch.zeros)(
         (M * topk_ids.shape[1] * max(gemm1_n, K),),
         device=hidden_states.device,
         dtype=hidden_states.dtype,
@@ -258,6 +279,10 @@ def fused_marlin_moe(
     intermediate_cache1 = intermediate_cache1.view(-1, gemm1_n)
     intermediate_cache3 = intermediate_cache13[: M * topk_ids.shape[1] * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
+    if sparse_clear:
+        from sglang_qsa_hisparse.kernels.marlin_prefill_align import clear_skipped_routes
+
+        clear_skipped_routes(topk_ids, intermediate_cache1)
 
     use_atomic_add = (
         not deterministic
@@ -331,6 +356,8 @@ def fused_marlin_moe(
 
     if expert_map is not None:
         intermediate_cache3.zero_()
+    elif sparse_clear:
+        clear_skipped_routes(topk_ids, intermediate_cache3)
 
     intermediate_cache3 = moe_wna16_marlin_gemm(
         intermediate_cache2,
@@ -420,7 +447,15 @@ def _dispatch_marlin(*args, **kwargs):
     from sglang_qsa_hisparse.kernels.marlin_verify import marlin_verify_rows
 
     hidden_states = kwargs["hidden_states"]
-    return marlin_verify_rows(
+    kernel = marlin_verify_rows
+    if (
+        hidden_states.shape[0] == 4
+        and os.environ.get("SGLANG_QSA_TP1_VERIFY_SHARED_EXPERTS") == "1"
+    ):
+        from sglang_qsa_hisparse.kernels.marlin_shared import shared_marlin_rows
+
+        kernel = shared_marlin_rows
+    return kernel(
         hidden_states, kwargs["w1"], kwargs["w2"], kwargs["w1_scale"], kwargs["w2_scale"],
         kwargs["topk_ids"], kwargs["topk_weights"],
         zero_copy_context.get_moe_output(hidden_states),

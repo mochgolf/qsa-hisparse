@@ -432,6 +432,7 @@ class PackedVerifyCache:
         refetch_stats: bool = False,
         hot_blocks: int | None = None,
         fifo: bool = False,
+        demand_map: bool = False,
     ):
         if (
             host_slabs.device.type != "cpu"
@@ -472,11 +473,17 @@ class PackedVerifyCache:
         dev = self.device
         i32 = dict(dtype=torch.int32, device=dev)
 
-        self.hot = torch.empty(
-            (self.num_layers, self.num_leases, self.hot_blocks, self.item_bytes),
-            dtype=torch.uint8,
-            device=dev,
-        )
+        self.pages = None
+        shape = self.num_layers, self.num_leases, self.hot_blocks, self.item_bytes
+        if demand_map:
+            if not (dev.type == "cuda" and fifo and self.hot_blocks >= self.num_blocks):
+                raise ValueError("on-demand verify backing requires CUDA DIRECT addressing")
+            from .verify_pages import DirectVerifyPages
+
+            self.pages = DirectVerifyPages(*shape, dev)
+            self.hot = self.pages.tensor
+        else:
+            self.hot = torch.empty(shape, dtype=torch.uint8, device=dev)
         self.blk_slot = torch.full(
             (self.num_layers, self.num_leases, self.num_blocks), -1, **i32
         )
@@ -682,10 +689,15 @@ class PackedVerifyCache:
             num_warps=4,
         )
 
+        compact_columns = _COMPACT_COLUMNS
         compact_word_tile = min(_WORD_TILE, triton.next_power_of_2(self.row_words))
+        if self.pages is not None and self.verify_width == 4 and self.row_words == 64:
+            # SM89 four-row DIRECT: use two word tiles per 512-byte row.
+            # Only tile zero updates the position table and error counts.
+            compact_columns, compact_word_tile = 8, 32
         _compact_verify_kernel[(
             rows,
-            triton.cdiv(_TOPK_COLUMNS, _COMPACT_COLUMNS),
+            triton.cdiv(_TOPK_COLUMNS, compact_columns),
             triton.cdiv(self.row_words, compact_word_tile),
         )](
             raw_indices,
@@ -711,7 +723,7 @@ class PackedVerifyCache:
             self.row_words,
             self.item_words,
             compact_uint8.shape[1],
-            _COMPACT_COLUMNS,
+            compact_columns,
             compact_word_tile,
             num_warps=4,
         )

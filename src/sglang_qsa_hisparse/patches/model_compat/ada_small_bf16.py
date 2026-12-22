@@ -23,6 +23,7 @@ from sglang_qsa_hisparse.patching import patch
 _decode = ContextVar("qsa_sm89_bf16_small_decode", default=False)
 _verify = ContextVar("qsa_sm89_bf16_small_verify", default=False)
 _verify_parity = ContextVar("qsa_sm89_tp1_verify_parity", default=False)
+_extend_row = ContextVar("qsa_mtp_extend_row", default=None)
 _certified_head_capture = ContextVar("qsa_certified_greedy_head_capture", default=False)
 _DECODE_GRAPH_RUNNER = "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner"
 _CERTIFIED_HEAD_VARIANT = "qsa-certified-greedy"
@@ -30,6 +31,11 @@ _CERTIFIED_HEAD_VARIANT = "qsa-certified-greedy"
 
 def target_verify_uses_decode_math():
     return _verify_parity.get()
+
+
+def draft_extend_row():
+    """The live CUDA graph index, shared by QSA and the single-layer draft MoE."""
+    return _extend_row.get()
 
 
 def _uses_certified_head_graph(runner):
@@ -55,11 +61,27 @@ def _uses_certified_head_graph(runner):
 def _capture_certified_head(original, self, size, forward, variant_label=None, attention_variant=None):
     result = original(self, size, forward, variant_label, attention_variant)
     if size == 1 and variant_label is None and _uses_certified_head_graph(self):
+        cursor_token = None
+        if os.environ.get("SGLANG_QSA_TP1_GDN_HANDOFF") == "1":
+            from sglang_qsa_hisparse.hisparse.gdn_handoff import GDNHandoff, capturing
+
+            qsa = getattr(self.model_runner.hisparse_coordinator, "adapter", None)
+            if (
+                getattr(qsa, "finish_verify_at_scheduler", False)
+                and qsa.verify_width == 4 and qsa.prefix_cache is None
+                and self.model_runner.server_args.disable_radix_cache
+                and not self.model_runner.server_args.enable_linear_replayssm
+                and attention_variant is None
+            ):
+                qsa.gdn_handoff = GDNHandoff(qsa.device)
+                cursor_token = capturing.set(qsa.gdn_handoff)
         token = _certified_head_capture.set(True)
         try:
             original(self, size, forward, _CERTIFIED_HEAD_VARIANT, attention_variant)
         finally:
             _certified_head_capture.reset(token)
+            if cursor_token is not None:
+                capturing.reset(cursor_token)
     return result
 
 
@@ -140,15 +162,52 @@ _PARITY_PROJECTION_PLANS = {
 }
 
 
+def _draft_extend_index(model, input_ids, batch):
+    if (
+        not getattr(model, "_qsa_extend_last", False)
+        or batch.batch_size != 1
+        or input_ids is None
+        or input_ids.shape != (4,)
+        or not input_ids.is_cuda
+        or model.start_layer != 0
+        or model.end_layer != 1
+        or model.has_ple
+        or not model.layers[0].is_qsa
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    info = batch.spec_info
+    index = getattr(info, "select_index", None)
+    if (
+        not isinstance(index, torch.Tensor)
+        or index.shape != (1,)
+        or index.dtype != torch.int64
+        or index.device != input_ids.device
+        or getattr(info, "num_tokens_per_req", None) != 4
+        or getattr(info, "num_front_tokens", None) != 0
+        or getattr(info, "num_tokens_for_logprob_per_req", None) != 1
+    ):
+        return None
+    return index
+
+
 @patch(
     "sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.forward",
     "around",
     feature=MODEL_COMPAT,
     row="D04",
-    reason="Keep the target verifier arithmetic and Qwen4 prefill outside the SM89 draft projection path.",
+    reason="Scope SM89 draft projections and TP1 row selection to Qwen4 MTP.",
 )
 def _small_projection_scope(original, self, input_ids, positions, forward_batch, *args, **kwargs):
     mode = forward_batch.forward_mode
+    if mode.is_draft_extend_v2():
+        index = _draft_extend_index(getattr(self, "model", None), input_ids, forward_batch)
+        if index is not None:
+            token = _extend_row.set(index)
+            try:
+                return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+            finally:
+                _extend_row.reset(token)
     if (
         os.environ.get("SGLANG_QSA_SM89_SKINNY_BF16") != "1"
         or not (mode.is_decode() or mode.is_draft_extend_v2())
@@ -470,9 +529,33 @@ def _target_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
         "sglang.srt.layers.moe.moe_runner.marlin.fused_experts_none_to_marlin",
         "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher.dispatch",
     ),
-    reason="Keep native single-row Marlin partitions while sharing projection and verify launches across rows.",
+    reason="Preserve target Marlin partitions and route only the selected MTP extension row.",
 )
 def _target_routed_experts(original, self, hidden_states, *, defer_finalize=False):
+    index = _extend_row.get()
+    if (
+        index is not None
+        and not defer_finalize
+        and not self.enable_shared_expert_fusion
+        and hidden_states.shape == (4, 2048)
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        # Keep the original four-row BF16 GEMMs, including the router. A GEMV
+        # can round differently and change the next draft even with greedy MTP.
+        logits, _ = self.gate(hidden_states)
+        topk = self.topk(hidden_states, logits)
+        if isinstance(topk, StandardTopKOutput):
+            selected = StandardTopKOutput(
+                topk.topk_weights.index_select(0, index),
+                topk.topk_ids.index_select(0, index),
+                None if topk.router_logits is None else topk.router_logits.index_select(0, index),
+            )
+            routed = self.experts(hidden_states.index_select(0, index), selected)
+            # The shared expert gate adds in-place and requires distinct rows.
+            return torch.zeros_like(hidden_states).index_copy_(0, index, routed)
+        return self.experts(hidden_states, topk)
     if (
         target_verify_uses_decode_math()
         and hidden_states.ndim == 2

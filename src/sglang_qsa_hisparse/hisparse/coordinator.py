@@ -154,3 +154,6 @@ class QSAHiSparseCoordinator:
         if self.adapter.producer_stream is not None:
             self.adapter.producer_stream.synchronize()
         self.adapter.copy_stream.synchronize()
+        cache = getattr(self.adapter, "verify_cache", None)
+        if cache is not None and cache.pages is not None:
+            cache.pages.close()

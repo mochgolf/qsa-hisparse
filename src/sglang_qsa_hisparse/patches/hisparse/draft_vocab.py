@@ -119,5 +119,18 @@ def _compact_draft_head(_result, worker):
     # Leave the original shared object and target logits processor untouched.
     model.lm_head = compact
     model.logits_processor.vocab_size = len(ids)
+    if (
+        os.environ.get("SGLANG_QSA_TP1_MTP_EXTEND_LAST") == "1"
+        and os.environ.get("SGLANG_QSA_HISPARSE_V3") == "p2-offload"
+        and os.environ.get("SGLANG_QSA_TP1_ORDERED_ATTENTION") == "1"
+        and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 1
+        and (model.hidden_size, model.hc_count) == (2048, 4)
+        and config.speculative_eagle_topk == 1
+        and config.speculative_num_steps == 3
+        and torch.cuda.get_device_capability(weight.device) == (8, 9)
+    ):
+        # Only the single-layer MTP wrapper consumes both outputs by select_index.
+        model.model._qsa_extend_last = True
+        logger.info("Qwen4 MTP enabled selected-row QSA and routed experts for draft extend")
     worker.hot_token_id = torch.tensor(ids, device=weight.device, dtype=torch.long)
     logger.info("Qwen4 MTP draft head: %d tokens (full target head: %d)", len(ids), target_head.org_vocab_size)
